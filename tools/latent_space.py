@@ -5,7 +5,8 @@
         --targets /cluster/projects/ska/illustris/tng50-1.pointclouds/v3 \
         --out outputs/clip/stage_e/e18_complete_independent/latent [--device cuda] [--figures properties ...]
 
-Only validation galaxies (their frozen clouds, in the run's rotation mode); the test set stays untouched. The run's
+Only validation galaxies (their frozen clouds, in the run's rotation mode, or --rotation's); the test set stays
+untouched. The run's
 best.pt embeds every validation galaxy of every snapshot once; the embeddings are cached in OUT/embeddings.npz
 (--recompute redoes them). A galaxy with too few gas cells has no gas embedding (the dataset's mask); every figure
 uses only the embeddings that exist. 2-d maps are t-SNE on cosine distance (fixed seed): nearby points are similar,
@@ -137,28 +138,38 @@ def fig_legend(fig, handles, ncol: int, y: float = -0.02) -> None:
 
 
 # ------------------------------------------------------------------------------------------------------- embeddings
+def rotation_of(args) -> str:
+    """The rotation mode of the figures: --rotation, else the run's own."""
+    return args.rotation or json.loads((args.run / "config.json").read_text())["rotation"]
+
+
 def embeddings(args) -> dict:
     cache = args.out / "embeddings.npz"
+    mode = rotation_of(args)
     if cache.exists() and not args.recompute:
-        print(f"embeddings from {cache}")
-        return dict(np.load(cache))
+        e = dict(np.load(cache))
+        cached = str(e.pop("rotation", json.loads((args.run / "config.json").read_text())["rotation"]))
+        if cached == mode:                                     # never reuse embeddings of the other rotation mode
+            print(f"embeddings from {cache}")
+            return e
     cfg, model, ck = load_run(args.run, data=args.data)
-    ds = run_dataset(cfg, "val")
-    print(f"{len(ds)} validation galaxies, checkpoint of epoch {ck.get('epoch')}, embedding on {args.device}")
+    ds = run_dataset(cfg, "val", rotation=mode)
+    print(f"{len(ds)} validation galaxies, checkpoint of epoch {ck.get('epoch')}, {mode} rotations, embedding on "
+          f"{args.device}")
     torch.set_num_threads(max(1, args.threads))
     res = embed({"run": model}, ds, device=args.device, batch_size=args.batch, workers=args.workers)
     out = {m: res["run"][m] for m in MODS}
     out.update(subhalo=res["subhalo"], snapshot=res["snapshot"], mstar=res["mstar"], mask=res["mask"],
                epoch=np.array(ck.get("epoch", -1)))
-    np.savez(cache, **out)
+    np.savez(cache, rotation=np.array(mode), **out)
     return out
 
 
 def independent_check(args) -> dict | None:
     """For a run trained with shared rotations: R@1 of snapshot 99's galaxies when each modality is rotated on its
     own, next to the run's own mode. Shared rotations let a model match galaxies by their orientation (the shortcut);
-    independent rotations remove it. None for a run that already uses independent rotations."""
-    if json.loads((args.run / "config.json").read_text())["rotation"] == "independent":
+    independent rotations remove it. None when the figures already use independent rotations."""
+    if rotation_of(args) == "independent":
         return None
     cache = args.out / "embeddings_independent_z0.npz"
     if cache.exists() and not args.recompute:
@@ -397,6 +408,9 @@ def main(argv=None) -> None:
     ap.add_argument("--recompute", action="store_true")
     ap.add_argument("--figures", nargs="+", choices=FIGURES, default=list(FIGURES),
                     help="redraw only these figures (summary.json keeps the other figures' numbers)")
+    ap.add_argument("--rotation", choices=["shared", "independent"], default=None,
+                    help="rotation of the validation clouds for every figure (default: the run's own); give a "
+                         "separate --out, e.g. latent_independent for a shared-rotation run")
     args = ap.parse_args(argv)
     args.out.mkdir(parents=True, exist_ok=True)
     plt.rcParams.update({"pdf.fonttype": 42, "font.family": "DejaVu Sans", "axes.unicode_minus": True})
@@ -414,8 +428,8 @@ def main(argv=None) -> None:
 
     path = args.out / "summary.json"
     summary = json.loads(path.read_text()) if path.exists() else {}
-    summary.update(run=str(args.run), epoch=int(E["epoch"]), galaxies_z0=int(len(z0)), galaxies_all=int(len(snap)),
-                   retrieval_by_snapshot=retrieval_by_snapshot(E, has, snap, redshift))
+    summary.update(run=str(args.run), epoch=int(E["epoch"]), rotation=rotation_of(args), galaxies_z0=int(len(z0)),
+                   galaxies_all=int(len(snap)), retrieval_by_snapshot=retrieval_by_snapshot(E, has, snap, redshift))
     if "modalities" in args.figures:
         summary["gap"] = fig_modalities(args.out, E, z0, mstar, has, args.seed)
     if "properties" in args.figures:
