@@ -13,6 +13,8 @@ lie on a branch cached for a later snapshot of the dataset, one that reaches z =
 request, after 100 of them have been compared with the API (--no-branch-reuse fetches all). The first time, snapshot 99's
 SubhaloGrNr is copied into OUT/splits.h5, so later snapshots can be linked after snapshot 99's raw data is deleted.
 
+A dataset whose OUT/splits.h5 keeps units' earlier splits (tools/merge_splits.py) gets them per galaxy as split_v3.
+
 Only root, snap and chunk_rows may differ from the dataset's settings. Running it again for the same snapshot changes
 nothing (branches are cached); a selection that would differ from an existing one is refused.
 """
@@ -117,6 +119,9 @@ def main() -> None:
                                                cfg.split, cfg.seed)
         table.update(split=code, z0_subhalo=desc, z0_group=z0_group, unit_snap=unit_snap, unit_group=unit_group,
                      has_branch=has_branch)
+        earlier = lineage.load_unit_column(out, "split_v3")
+        if earlier is not None:                 # merged splits: each galaxy's split before the merge (-1: new unit)
+            table["split_v3"] = np.array([earlier.get(int(k), -1) for k in keys], dtype=np.int8)
         table["shard"] = shard_plan(table, cfg.shard_size)
 
         path = sdir / "selection.h5"
@@ -128,14 +133,14 @@ def main() -> None:
         cfg.save(sdir / "config.json")
         write_table(path, table, {"config": cfg.to_json(), "splits": ",".join(SPLITS), "snapshot": int(cfg.snap),
                                   "redshift": snap.redshift})
-        lineage.save_splits(out, registry, z0_grnr, SPLITS)
+        lineage.save_splits(out, registry, z0_grnr, SPLITS[:len(cfg.split)])
 
     n = len(table["subhalo"])
     cen = table["central"]
     print(f"snapshot {cfg.snap} (z = {snap.redshift:.4f}): {n:,} galaxies ({cen.sum():,} centrals, {(~cen).sum():,} "
           f"satellites) in {len(np.unique(table['group'])):,} halos; {table['shard'].max() + 1} shards of up to "
           f"{cfg.shard_size}")
-    for c, name in enumerate(SPLITS):
+    for c, name in enumerate(SPLITS[:len(cfg.split)]):
         s = code == c
         print(f"  {name:5s}: {s.sum():5,} galaxies ({s.mean():.1%}) in {len(np.unique(table['group'][s])):5,} halos")
     print(f"  split units: {len(np.unique(keys)):,}, of which {n_new:,} new (dataset total {len(registry):,}); "

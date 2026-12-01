@@ -1,0 +1,101 @@
+#!/bin/bash
+# Stage F: build the raw point-cloud store tng50-1.pointclouds/complete (configs/pc_full.json, store "raw"): for every
+# galaxy the whole bound block of each particle type with the snapshot's own values, bit for bit (above 262,144 per
+# type a uniform random subset), one snapshot after another, with tools/stream_snapshot.py. Every transformation
+# (units, centring, derived values, sampling, scaling) happens when clouds are drawn (galaxyclip3d/dataset.py); nothing
+# is frozen.
+#
+#   SNAPS=99 env -u SLURM_JOB_ID sbatch --export=ALL --time=04:00:00 slurm/full_rebuild.submit   # one snapshot
+#   env -u SLURM_JOB_ID sbatch slurm/full_rebuild.submit          # 99 (skipped once done), then 91 84 78 67 50
+#   SNAPS="91 84 78 67 50" env -u SLURM_JOB_ID sbatch --export=ALL --nodelist=hilo slurm/full_rebuild.submit
+#                                       # a second job beside the first: jobs share the snapshots out, since each
+#                                       # snapshot is built under a lock (OUT/.locks/NNN.lock) and the others skip it
+#
+# Progress: outputs/full_rebuild/STATUS.md, rewritten every 5 seconds while the job runs (open it in the file pane), or
+#   python3 tools/stream_snapshot.py status --out /cluster/projects/ska/illustris/tng50-1.pointclouds/complete \
+#       --snap 99 91 84 78 67 50 --log slurm/log/full_rebuild_<job>.out
+#
+# Before the first snapshot, tools/merge_splits.py starts the store from the old 5 R1/2 dataset's split units (kept in
+# tng50-1.pointclouds/complete_r5_meta, with its merger-tree branches) with test moved to val (each galaxy's earlier
+# split kept as split_v3), so training uses exactly the old training galaxies. Merger-tree branches are copied from
+# there too (no API requests for them). Snapshot 99 streams from the full local copy tng50-1.new; 91-50 from the TNG
+# server (only the fields the builder reads, about 1.1 TB each through the job's /scratch, about 3.8 h each). Per
+# snapshot: shards (staged blocks freed shard by shard), the index, targets.h5, quality checks. Resumable: the requeue
+# at the time limit, or a new submission, continues where the last one stopped. Download settings can be changed
+# while it runs in ${OUT}/stream_overrides.json (DATASET.md).
+#
+# Cluster rules this keeps: --account=cai_ivs; submit with `env -u SLURM_JOB_ID sbatch`; no GPU (no enforce-binding);
+# /usr/bin/python3 with the repo's pylibs (no torch needed); /scratch is private to the job.
+# Memory: the largest block (subhalo 0's 384 million bound dark-matter particles at snapshot 91) needs about 25 GB in
+# one extraction process, next to the other workers' blocks.
+#SBATCH --job-name=full-rebuild
+#SBATCH --partition=cpu
+#SBATCH --account=cai_ivs
+#SBATCH --time=30:00:00
+#SBATCH --nodes=1
+#SBATCH --ntasks=1
+#SBATCH --cpus-per-task=16
+#SBATCH --mem=96G
+#SBATCH --signal=B:SIGUSR1@300
+#SBATCH --requeue
+#SBATCH --open-mode=append
+#SBATCH --output=/cluster/home/magilolg/dev/GalaxyCLIP_3D/slurm/log/full_rebuild_%j.out
+#SBATCH --error=/cluster/home/magilolg/dev/GalaxyCLIP_3D/slurm/log/full_rebuild_%j.out
+
+set -uo pipefail
+PROJECT_DIR=/cluster/home/magilolg/dev/GalaxyCLIP_3D
+CONFIG="${CONFIG:-configs/pc_full.json}"
+PC=/cluster/projects/ska/illustris/tng50-1.pointclouds
+OUT="${OUT:-${PC}/complete}"
+FROM="${FROM:-${PC}/complete_r5_meta}"         # split units and merger-tree branches come from here
+LOCAL=/cluster/projects/ska/illustris/tng50-1.new
+SNAPS="${SNAPS:-99 91 84 78 67 50}"
+ALL_SNAPS="99 91 84 78 67 50"                  # rows of the status page
+WORKERS="${WORKERS:-25}"
+RAW="/scratch/${USER}/tng-stream"
+STATUS="${PROJECT_DIR}/outputs/full_rebuild/STATUS.md"
+LOG="${PROJECT_DIR}/slurm/log/full_rebuild_${SLURM_JOB_ID:-none}.out"
+export PYTHONPATH="${PROJECT_DIR}/pylibs"
+PY="/usr/bin/python3 -s -u"
+
+# Requeue: forward SIGUSR1 to python (it stops after the running extractions), then requeue this job
+sig_handler_USR1() {
+    echo "STOP SIGNAL DETECTED — $(date)"
+    if [[ -n "${PY_PID:-}" ]]; then
+        kill -USR1 "${PY_PID}" 2>/dev/null || true
+        for i in $(seq 1 240); do kill -0 "${PY_PID}" 2>/dev/null || break; sleep 1; done
+    fi
+    scontrol requeue "${SLURM_JOB_ID}"
+    exit 0
+}
+trap 'sig_handler_USR1' USR1
+
+cd "${PROJECT_DIR}"
+mkdir -p "$(dirname "${STATUS}")"
+echo "[full] $(date) on $(hostname), job ${SLURM_JOB_ID:-none}, snapshots ${SNAPS}, out ${OUT}, ${WORKERS} parallel files"
+
+if [[ ! -e "${OUT}/splits.h5" ]]; then
+    ${PY} tools/merge_splits.py --from "${FROM}" --to "${OUT}" || { echo "[full] merging the splits failed"; exit 1; }
+fi
+
+rc=0
+for s in ${SNAPS}; do
+    if [[ "${s}" == "99" ]]; then SRC="--source local:${LOCAL}"; else SRC="--source api"; fi
+    for pass in 1 2 3 4 5; do
+        ${PY} tools/stream_snapshot.py run --config "${CONFIG}" --out "${OUT}" --snap "${s}" ${SRC} --raw "${RAW}" \
+            --lineage-from "${FROM}" --fetch-workers "${WORKERS}" --extract-workers 8 --min-free-gb 90 \
+            --targets \
+            --status-file "${STATUS}" --status-every 5 --status-snaps ${ALL_SNAPS} --status-log "${LOG}" \
+            --status-title "Raw point-cloud store (Stage F)" &
+        PY_PID=$!
+        wait ${PY_PID}
+        rc=$?
+        [[ ${rc} -eq 0 || ${rc} -eq 2 || ${rc} -eq 3 ]] && break
+        echo "[full] snapshot ${s}: pass ${pass} of 5 ended with code ${rc} — $(date); next pass in 5 minutes"
+        sleep 300 &
+        wait $!
+    done
+    [[ ${rc} -eq 3 ]] && exit 3
+    if [[ ${rc} -ne 0 ]]; then echo "[full] snapshot ${s} not finished (code ${rc}); stopping — $(date)"; exit ${rc}; fi
+done
+echo "[full] all requested snapshots done — $(date)"

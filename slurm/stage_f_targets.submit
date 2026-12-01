@@ -1,0 +1,46 @@
+#!/bin/bash
+# Stage F, part 1: physical targets and quality checks for every snapshot of tng50-1.pointclouds/complete, one
+# array task per snapshot (99 91 84 78 67 50):
+#
+#   env -u SLURM_JOB_ID sbatch slurm/stage_f_targets.submit
+#
+#   * tools/build_targets.py writes complete/snap_NNN/targets.h5 (about 1 MB; nothing else in the dataset changes).
+#     The group catalogs come from tng50-1.new (kept for all six snapshots); the streamed snapshots' own build root
+#     was the job's /scratch, deleted after streaming, hence --root.
+#   * tools/check_pointclouds.py checks every shard (counts, NaN, value ranges, splits) and draws example clouds:
+#     outputs/pointcloud_qa/qa_clouds_complete_snapNNN.pdf and .log. It only reads the dataset.
+#   Snapshot 99 of complete is identical to v3's, so its targets must equal v3/snap_099/targets.h5 (checked after).
+#SBATCH --job-name=stage_f_targets
+#SBATCH --partition=cpu
+#SBATCH --account=cai_ivs
+#SBATCH --array=0-5
+#SBATCH --nodes=1
+#SBATCH --ntasks=1
+#SBATCH --cpus-per-task=16
+#SBATCH --mem=48G
+#SBATCH --time=03:00:00
+#SBATCH --output=/cluster/home/magilolg/dev/GalaxyCLIP_3D/slurm/log/stage_f_targets_%A_%a.out
+#SBATCH --error=/cluster/home/magilolg/dev/GalaxyCLIP_3D/slurm/log/stage_f_targets_%A_%a.out
+
+set -euo pipefail
+SNAPS=(99 91 84 78 67 50)
+SNAP=${SNAPS[$SLURM_ARRAY_TASK_ID]}
+PROJECT_DIR=/cluster/home/magilolg/dev/GalaxyCLIP_3D
+PYTHON=/cluster/home/magilolg/venvs/tts-fish/bin/python
+DATA=/cluster/projects/ska/illustris/tng50-1.pointclouds/complete
+ROOT=/cluster/projects/ska/illustris/tng50-1.new
+QA=$PROJECT_DIR/outputs/pointcloud_qa
+cd "$PROJECT_DIR"
+mkdir -p "$QA"
+export PYTHONPATH=pylibs:.
+
+echo "[stage F] $(date) snapshot $SNAP on $(hostname)"
+if [[ -e "$DATA/snap_$(printf %03d "$SNAP")/targets.h5" ]]; then
+    echo "targets.h5 exists already, leaving it as it is"
+else
+    "$PYTHON" -s tools/build_targets.py --out "$DATA" --snap "$SNAP" --root "$ROOT" --workers 16
+fi
+echo "[stage F] $(date) targets done, checking the shards"
+"$PYTHON" -s tools/check_pointclouds.py --out "$DATA" --snap "$SNAP" \
+    --pdf "$QA/qa_clouds_complete_snap$(printf %03d "$SNAP").pdf" 2>&1 | tee "$QA/qa_complete_snap$(printf %03d "$SNAP").log"
+echo "[stage F] $(date) snapshot $SNAP done"

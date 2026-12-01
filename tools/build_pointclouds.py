@@ -29,7 +29,7 @@ from galaxyclip3d.pointclouds.config import Config        # noqa: E402
 from galaxyclip3d.pointclouds.extract import extract      # noqa: E402
 from galaxyclip3d.pointclouds.layout import read_table, shard_path, snapshot_dir  # noqa: E402
 from galaxyclip3d.pointclouds.snapshot import Snapshot    # noqa: E402
-from galaxyclip3d.pointclouds.store import write_shard    # noqa: E402
+from galaxyclip3d.pointclouds.store import units_attr, write_shard    # noqa: E402
 
 REPO = Path(__file__).resolve().parents[1]
 
@@ -79,7 +79,8 @@ def build(cfg: Config, table: dict[str, np.ndarray], rows: np.ndarray, path: Pat
     write_shard(path, galaxies, particles, {"config": cfg.to_json(), "snapshot": int(cfg.snap),
                                              "redshift": snap.redshift, "source": str(cfg.root),
                                              "git_commit": git_commit(), "host": socket.gethostname(),
-                                             "created": time.strftime("%Y-%m-%d %H:%M:%S")})
+                                             "created": time.strftime("%Y-%m-%d %H:%M:%S"),
+                                             **({"units": units_attr(snap.units)} if cfg.raw else {})})
     print(f"{label} wrote {path.name}: {len(rows)} galaxies in {time.time() - t0:.0f} s", flush=True)
 
 

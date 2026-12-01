@@ -108,6 +108,9 @@ def main() -> None:
     from sklearn.preprocessing import StandardScaler
     sdir = snapshot_dir(args.out, args.snap)
     cfg = Config.load(sdir / "config.json")
+    if cfg.raw:
+        sys.exit(f"tools/clip_baselines.py draws spheres of a derived store (such as v3); a raw store such as "
+                 f"{args.out} is drawn with galaxyclip3d.dataset.PointCloudDataset")
     index = read_table(sdir / "index.h5")
     usable, mask = masks(index, cfg, cfg.train_radius)
     args.save.mkdir(parents=True, exist_ok=True)

@@ -233,6 +233,14 @@ python3 tools/stream_snapshot.py status --out /cluster/projects/ska/illustris/tn
   The server lets about 7 files download at once: 50 in parallel (snapshot 84, 30 min) gave the same 68–79 GB per
   15 minutes with 87% of attempts refused, so 25 stays. Full files wait in the same queue (HTTP 403 after 35 s,
   HTTP 504 after 50 s, first byte after 40 s, then 13–19 MB/s each), so they are no way around it.
+- **Targets and checks (Stage F, 2026-11-25).** Streaming writes no `targets.h5`. `slurm/stage_f_targets.submit` (one
+  CPU array task per snapshot, about 2 minutes each) runs `tools/build_targets.py --root tng50-1.new` (the kept group
+  catalogs; the streamed snapshots' own build root was the job's deleted `/scratch`) and `tools/check_pointclouds.py`
+  for all six snapshots of `complete`. Snapshot 99's `targets.h5` is identical to v3's (26 columns, 5,254 galaxies);
+  all six snapshots pass the checks (QA PDFs and logs in `outputs/pointcloud_qa/qa_*complete_snapNNN*`). Medians from
+  z = 0 to z = 1: mean stellar age 5.9 → 2.0 Gyr, log sSFR −10.0 → −9.4, gas fraction 0.76 → 0.87, log M* 9.1 → 9.0.
+  Halos whose galaxies end in different z = 0 halos (so may sit in different splits): 0 at z = 0, 37, 72, 110, 143,
+  160 at z = 0.1 … 1.
 - **Changing download settings while a job runs.** `stream_overrides.json` in the dataset folder replaces the command
   line's download settings, e.g. `{"fetch_workers": 50, "max_backoff": 120, "retries": 90}` (files in parallel; the
   longest wait between attempts, in seconds; attempts per file; also `timeout`). It is read when a snapshot starts and
@@ -240,14 +248,104 @@ python3 tools/stream_snapshot.py status --out /cluster/projects/ska/illustris/tn
   above a lower number stop after their current file. A setting left out, or the file removed, means the command
   line's value again. The log reports every change and ignores invalid values.
 
+## Raw store of whole galaxies (Stage F)
+
+`/cluster/projects/ska/illustris/tng50-1.pointclouds/complete` (settings `configs/pc_full.json`, `store: "raw"`) was
+rebuilt from scratch on 2026-11-26/27: whole galaxies, the snapshot's own values, one merged validation set, and
+nothing frozen. The old 5 R½ dataset was deleted on 2026-11-26, after a yes from the user; its bookkeeping
+(split units, merger-tree branches, selections, targets; 72 MB) is kept in `complete_r5_meta`, which the rebuild starts
+from. v3 stays as it is, so Stage E's z = 0 numbers can still be reproduced.
+
+```bash
+env -u SLURM_JOB_ID sbatch slurm/full_rebuild.submit      # 99 from the local copy, then 91 84 78 67 50 from the TNG server
+python3 tools/stream_snapshot.py status --out /cluster/projects/ska/illustris/tng50-1.pointclouds/complete \
+    --snap 99 91 84 78 67 50 --log slurm/log/full_rebuild_<job>.out
+PYTHONPATH=pylibs python3 -s tools/check_pointclouds.py --out /cluster/projects/ska/illustris/tng50-1.pointclouds/complete \
+    --snap 99 --compare-raw /cluster/projects/ska/illustris/tng50-1.new --workers 8   # every stored value vs the snapshot
+```
+
+- **Raw values.** Each shard holds, per galaxy and type, the rows of the subhalo's bound block exactly as the snapshot
+  has them: the same fields the builder reads (gas: `Coordinates`, `Velocities`, `Masses`, `Density`,
+  `InternalEnergy`, `ElectronAbundance`, `NeutralHydrogenAbundance`, `StarFormationRate`, `GFM_Metallicity`,
+  `MagneticField`; dark matter: `Coordinates`, `Velocities`; stars: `Coordinates`, `Velocities`, `Masses`,
+  `GFM_InitialMass`, `GFM_Metallicity`, `GFM_StellarFormationTime`), with their types (float64 `Coordinates`) and the
+  simulation's units, bit for bit. Wind cells stay among the star particles (`GFM_StellarFormationTime` <= 0); the
+  loader leaves them out. Each shard records the snapshot's units (scale factor, h, box, cosmology) in its attributes.
+- **The cap, uniform.** Above 262,144 rows of a type (13% of galaxies for stars and gas, 30% for dark matter) a uniform
+  random 262,144 are kept, every row equally likely, seeded by (dataset seed, subhalo, type) and in snapshot order.
+  There are no per-particle weights; `n_<type>_bound` and `n_<type>_stored` give the fraction.
+- **Per-galaxy columns** come from all bound particles before the cap: whole-galaxy counts (`n_stars_full`, `n_dm_full`,
+  `n_gas_full`, `hi_eff_full`), farthest particles (`rmax_<type>_kpc`), extents (`r99_<modality>_kpc`: 99% of the bound
+  mass, dark matter by number, HI by neutral-hydrogen mass), the counts at 2–10 R½, and the raw centre (`centre`,
+  SubhaloPos) and `bulk_velocity`.
+- **Preprocessing happens when clouds are drawn** (`pointclouds/sampling.py`, `draw_raw`), for training and validation
+  alike: points are drawn from the raw values (stars by mass, dark matter uniformly, gas by mass, HI by HI mass with
+  replacement), and only the drawn points are converted (`extract.convert`). Positions are the particles' own, in kpc
+  from the galaxy's centre with the periodic box wrapped, with no shift inside gas cells. Velocities are in km/s
+  relative to the galaxy's bulk motion. Stage F runs give both **fixed units** (`position_unit_kpc=100`,
+  `velocity_unit_kms=200`): one constant for every modality, galaxy and snapshot, so the clouds of a galaxy keep their
+  common centre and their sizes relative to one another, and every galaxy keeps its absolute size and speed. This is
+  needed because the encoders' first layer (Linear, then LayerNorm) cancels the size of its input: with raw hundreds of
+  kpc and km/s it was blind to galaxy size (doubling positions and velocities changed its output by at most 0.0001,
+  against 0.005–0.05 in fixed units) and to the standardized physical values (shuffling them: at most 0.0003, against
+  0.01–0.44). In fixed units, 200 validation galaxies span positions 0.001–2.6 and velocities 0.06–1.9 (1st to 99th
+  percentile), next to standardized physical values of about −3 to +2.5. Other switches, per run: `positions="r99"`
+  (each cloud by its own r99, with `size_input` for `log_size`; this breaks the modalities' common scale),
+  `velocities="vmax"`, and a sphere (`radius` in R½).
+- **No frozen clouds.** Validation clouds are drawn exactly as training clouds, seeded by (dataset seed, snapshot,
+  subhalo), so every evaluation sees the same ones; training draws anew every time. `finalize_pointclouds.py` writes only
+  the indexes.
+- **Statistics belong to the run.** The physical values (stars `age`, `log_z`; gas `log_nh`, `log_t`, `log_z`, `log_b`)
+  are standardized with statistics from 1,024 training galaxies drawn with the run's own settings
+  (`dataset.feature_stats`, seeded, so the same settings give the same numbers). A training run saves them as
+  `feature_stats.json` in its folder and in its checkpoints, and `evaluation.load_run` makes `run_dataset` use them.
+  Positions and velocities are not standardized.
+- **One validation set.** `tools/merge_splits.py` starts the dataset from the old split units with test moved to val.
+  The training galaxies stay exactly the old ones; every galaxy keeps its earlier split in `split_v3` (0 train, 1 val,
+  2 test). `PointCloudDataset(..., "test")` raises an error.
+- **Targets.** `targets.h5` as before, measured over the whole galaxy (stellar age, HI and gas masses), computed from
+  the raw values (`Shard.physical`); the `r99` columns are copied in.
+- **Built 2026-11-26 00:47 to 2026-11-27 00:18 (23.5 h)** by three parallel jobs: 173226 (honolulu: snapshot 99
+  from the local copy in 29 min, then 84 until the node lost access to the ska folder at 05:07, "Permission denied"
+  on files it had been writing for hours, so the job stopped after five passes), 173231 (hilo: 91, then 84 resumed
+  from the staged blocks, then 50) and 173235 (hilo: 78, then 67). Downloads ran at 33–34 MB/s per snapshot while
+  three ran at once (55 MB/s for 50, mostly alone). 30,973 galaxies (99: 5,254, 91: 5,291, 84: 5,284, 78: 5,263,
+  67: 5,151, 50: 4,730), every snapshot's quality check "no problems", snapshot 99 also bit for bit against
+  `tng50-1.new`. Usable at the Stage E threshold (8,192 particles): train 18,182, val 4,561 (808 at z = 0), gas on
+  19,693; at 4,096: train 24,777, val 6,196.
+- **Space.** 474 GB for six snapshots (77–81 GB each; the 5 R½ format took 406 GB). Positions in float64
+  are the largest part; data loading reads about 25% more bytes than before.
+- **Quality checks** (`check_pointclouds.py`, run per snapshot by the build): stored rows = min(bound, cap), finite
+  values, every particle within its type's farthest bound particle, physical values in range, drawn points that are
+  particles' own positions within rmax. `--compare-raw ROOT` compares every stored value with a snapshot copy bit for
+  bit (a test changes one bit and is caught).
+- **Progress.** `outputs/full_rebuild/STATUS.md` is rewritten every 5 seconds: a table (snapshot, z, phase, files,
+  blocks, downloaded, speed, time left, last update), the overall time left, retried downloads, the free ska quota and
+  the log's last problem line. Each snapshot records its step in `snap_NNN/stream_phase.json`.
+- **Parallel jobs.** Several build jobs can work on the store at once, e.g. a second one with
+  `SNAPS="91 84 78 67 50" ... --nodelist=hilo`. Each snapshot is built under a lock (`.locks/NNN.lock`, flock, checked
+  to hold across nodes), and a run also leaves alone a snapshot whose phase file names another running job, so jobs
+  given the same list share it out. The selection and finalize steps take turns (`.locks/dataset.lock`), since they
+  write `splits.h5`, `index.h5` and `snapshots.json`. A test builds snapshots 99 and 91 at the same time and gets the
+  sequential result. Downloads share the TNG server (it served about 7 files at once to one job in 2026-11 tests), so
+  the status page estimates the time left from the bytes still to download over the combined speed.
+- **Tools not adapted** to raw stores (they draw spheres of derived stores such as v3 and say so):
+  `plot_clouds.py`, `clip_baselines.py`, `compare_radii.py`.
+- **Before (2026-11-25):** a derived full-galaxy build (`complete_full`, each cloud scaled by its own r99, gas points
+  shifted inside their cells, frozen validation clouds) was stopped at snapshot 84 and deleted. Its pilot's galaxy
+  numbers still hold: 5,254 galaxies at z = 0; at the Stage E threshold (8,192 particles) train 3,168 and val 808;
+  median r99 stars 16.8 kpc, dark matter 109 kpc, gas 113 kpc, HI 27 kpc; whole galaxies hold 4.6 times the dark matter
+  and 3.8 times the gas of the 5 R½ sphere.
+
 ## Caveats
 
 - Only particles bound to the galaxy are used: other subhalos' particles and unbound gas inside the sphere are not
   in the clouds.
 - Star-forming gas has the sub-grid model's effective temperature (about 10<sup>4.2</sup> K) and neutral fraction;
   the `sf` feature marks it. `NeutralHydrogenAbundance` in star-forming gas includes molecular hydrogen.
-- Positions and velocities are scaled per galaxy, so absolute size and mass are not in the clouds; `rhalf_star_kpc`,
-  `vmax`, `mstar` and `redshift` in the index can be added as galaxy-level inputs if needed.
+- In derived stores (v3) positions and velocities are scaled per galaxy, so absolute size and mass are not in the
+  clouds; `rhalf_star_kpc`, `vmax`, `mstar` and `redshift` in the index can be added as galaxy-level inputs if needed.
+  The raw store keeps positions in kpc and velocities in km/s.
 - Frozen sets exist for spheres of 3, 5 and 7.5 radii with 2,048 points, and for 5 radii with 1,024 and 4,096 points
   (`<split>_r5_p1024.h5` and `<split>_r5_p4096.h5`, read by `PointCloudDataset(..., budget=1024)` or `budget=4096`). For another sphere or point count run
   `tools/finalize_pointclouds.py --out DIR --snap S --radius R [--budget N] --frozen-only` (radii available: 2, 3, 5,

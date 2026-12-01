@@ -1,10 +1,17 @@
 """One galaxy's particles within a sphere, in physical units, ready for a shard file.
 
 Particles are those bound to the subhalo (one contiguous block per type in the snapshot), centred on SubhaloPos
-with the periodic box wrapped, cut to a sphere of cfg.extract_radius stellar half-mass radii. Wind cells are removed
-from the stars. Above cfg.cap particles per type a random subset is kept, each particle with inclusion probability
-pi = min(1, c q) (Poisson sampling): q follows mass for stars, is uniform for dark matter, and for gas is half mass,
-half HI mass, so that mass- and HI-weighted draws both stay unbiased once weighted by wcorr = 1 / pi.
+with the periodic box wrapped, cut to a sphere of cfg.extract_radius stellar half-mass radii, or not cut at all for
+whole galaxies (extract_radius null; then each type's extent is recorded too: r99, the radius holding 99% of its bound
+mass, and rmax, its farthest bound particle). Wind cells are removed from the stars. Above cfg.cap particles per type
+a random subset is kept, each particle with inclusion probability pi = min(1, c q) (Poisson sampling): q follows mass
+for stars, is uniform for dark matter, and for gas is half mass, half HI mass, so that mass- and HI-weighted draws both
+stay unbiased once weighted by wcorr = 1 / pi.
+
+Raw store (cfg.store "raw"): no conversion and no cut. Each type's whole bound block is kept, wind cells included,
+with the fields of READ exactly as the snapshot holds them (RAW_FIELDS), and above cfg.cap a uniform random subset of
+exactly cfg.cap rows, kept in snapshot order (no per-particle weights: every row was equally likely). convert() then
+turns drawn rows into physical values when clouds are made (pointclouds/sampling.py, draw_raw).
 """
 from __future__ import annotations
 
@@ -31,7 +38,29 @@ FIELDS = {      # stored per particle: name -> unit
     "stars": {"pos": "kpc", "vel": "km/s", "mass": "Msun", "mass_init": "Msun", "age": "Gyr", "log_z": "log10 Z/Zsun",
               "wcorr": "1 / inclusion probability"},
 }
+RAW_UNITS = {   # snapshot fields a raw store keeps unchanged: name -> unit (TNG data specifications)
+    "Coordinates": "ckpc/h", "Velocities": "km sqrt(a)/s", "Masses": "1e10 Msun/h",
+    "Density": "(1e10 Msun/h)/(ckpc/h)^3", "InternalEnergy": "(km/s)^2", "ElectronAbundance": "per hydrogen nucleus",
+    "NeutralHydrogenAbundance": "neutral hydrogen fraction", "StarFormationRate": "Msun/yr",
+    "GFM_Metallicity": "metal mass fraction", "MagneticField": "(h/a^2) (UnitPressure)^(1/2)",
+    "GFM_InitialMass": "1e10 Msun/h", "GFM_StellarFormationTime": "scale factor at birth (<= 0: wind cell)",
+}
+RAW_FIELDS = {name: {f: RAW_UNITS[f] for f in READ[name]} for name in READ}
+RAW_SHAPES = {"Coordinates": (np.float64, (3,)), "Velocities": (np.float32, (3,)), "MagneticField": (np.float32, (3,))}
 B_FLOOR_UG = 1e-6
+
+
+def stored_fields(cfg: Config) -> dict[str, dict[str, str]]:
+    """{type: {field: unit}} that a build with these settings stores per particle."""
+    return RAW_FIELDS if cfg.raw else FIELDS
+
+
+def raw_cat(field: str, parts: list[np.ndarray]) -> np.ndarray:
+    """The parts of a snapshot field joined, their type kept (an empty field gets the snapshot's type and shape)."""
+    if parts:
+        return np.concatenate(parts)
+    dtype, tail = RAW_SHAPES.get(field, (np.float32, ()))
+    return np.empty((0,) + tail, dtype=dtype)
 
 
 def inclusion_probabilities(q: np.ndarray, cap: int) -> np.ndarray:
@@ -46,6 +75,23 @@ def inclusion_probabilities(q: np.ndarray, cap: int) -> np.ndarray:
         else:
             hi = mid
     return np.minimum(1.0, hi * q)
+
+
+def mass_radius(r: np.ndarray, w: np.ndarray | None, q: float = 0.99) -> float:
+    """The radius holding the fraction q of the weights w (r99 for q = 0.99), or of the particles with w None (equal
+    weights: found without sorting, which matters for the largest dark-matter blocks); NaN when there is no weight."""
+    r = np.asarray(r, dtype=np.float64)
+    if w is None:
+        if not len(r):
+            return float("nan")
+        k = min(max(int(np.ceil(q * len(r))) - 1, 0), len(r) - 1)
+        return float(np.partition(r, k)[k])
+    w = np.asarray(w, dtype=np.float64)
+    if not len(r) or w.sum() <= 0:
+        return float("nan")
+    order = np.argsort(r, kind="stable")
+    c = np.cumsum(w[order])
+    return float(r[order][min(int(np.searchsorted(c, q * c[-1])), len(r) - 1)])
 
 
 def _cat(parts: list[np.ndarray], dtype, tail=()) -> np.ndarray:
@@ -94,27 +140,33 @@ def convert(name: str, d: dict, galaxy: dict, units: ph.Units, wcorr: np.ndarray
 def extract_type(snap: Snapshot, cfg: Config, galaxy: dict, name: str) -> tuple[dict[str, np.ndarray], dict]:
     """One particle type ('gas', 'dm' or 'stars') of one galaxy: ({field: array}, {count column: value}).
 
+    A derived store (cfg.store "derived") gets the particles inside the sphere (or every bound particle for whole
+    galaxies), wind cells removed, capped with a weighted subset and converted to physical values (convert). A raw
+    store (cfg.store "raw") gets every row of the subhalo's bound block, wind cells included, above the cap a uniform
+    random subset of exactly cfg.cap rows in snapshot order, with the fields of READ exactly as the snapshot holds
+    them. Counts and extents describe the galaxy's particles either way (wind cells left out, before the cap).
+
     Reads only the snapshot files that hold this galaxy's block of that type, so a streaming build
     (stream.py) can run it as soon as those files are on disk."""
     u = snap.units
     t = TYPES[name]
     rh = float(galaxy["rhalf_star_kpc"])
     radii_kpc = np.asarray(cfg.radii) * rh
-    r_ext = cfg.extract_radius * rh
+    r_ext = np.inf if cfg.full else cfg.extract_radius * rh
     counts: dict = {}
     start, n = int(galaxy["offsets"][t]), int(galaxy[f"n_{name}_bound"])
     two_pass = n > cfg.cap                      # the sphere may still need capping: decide after a light pass
     fields = FIRST_PASS[name] if two_pass else READ[name]
-    rows, radius, mass, hi = [], [], [], []
+    rows, radius, mass, hi, real = [], [], [], [], []
     raw = {f: [] for f in fields}
     for row0, ch in snap.blocks(t, start, n, fields, cfg.chunk_rows):
         r = np.linalg.norm(u.kpc(ph.relative_positions(ch["Coordinates"], galaxy["centre"], u.box)), axis=1)
-        inside = r <= r_ext
-        if name == "stars":
-            inside &= ch["GFM_StellarFormationTime"] > 0        # wind cells are not stars
-        sel = np.flatnonzero(inside)
+        ok = ch["GFM_StellarFormationTime"] > 0 if name == "stars" else np.ones(len(r), dtype=bool)  # wind: not stars
+        keep = np.ones(len(r), dtype=bool) if cfg.raw else (r <= r_ext) & ok    # a raw store keeps the whole block
+        sel = np.flatnonzero(keep)
         rows.append(row0 + sel)
         radius.append(r[sel])
+        real.append(ok[sel])
         if name in ("gas", "stars"):
             mass.append(np.asarray(ch["Masses"][sel], dtype=np.float64))
         if name == "gas":
@@ -122,34 +174,48 @@ def extract_type(snap: Snapshot, cfg: Config, galaxy: dict, name: str) -> tuple[
         if not two_pass:
             for f in fields:
                 raw[f].append(ch[f][sel])
-    rows, radius = _cat(rows, np.int64), _cat(radius, np.float64)
+    rows, radius, real = _cat(rows, np.int64), _cat(radius, np.float64), _cat(real, bool)
+    m_all = _cat(mass, np.float64)
+    rr = radius[real]                           # the galaxy's particles: wind cells left out
     for k, rk in zip(cfg.radii, radii_kpc):
-        counts[f"n_{name}_r{k:g}"] = int((radius <= rk).sum())
+        counts[f"n_{name}_r{k:g}"] = int((rr <= rk).sum())
     if name == "gas":
         hi_all = _cat(hi, np.float64)
         for k, rk in zip(cfg.radii, radii_kpc):
             w = hi_all[radius <= rk]
             counts[f"hi_eff_r{k:g}"] = float(w.sum() ** 2 / (w ** 2).sum()) if w.sum() > 0 else 0.0
-    if len(rows) > cfg.cap:
+    if cfg.full:            # the whole galaxy: counts, and the extents (r99 scales clouds in sampling.draw)
+        counts[f"n_{name}_full"] = int(len(rr))
+        counts[f"rmax_{name}_kpc"] = float(rr.max()) if len(rr) else float("nan")
+        counts[f"r99_{name}_kpc"] = mass_radius(rr, None if name == "dm" else m_all[real])
+        if name == "gas":
+            counts["hi_eff_full"] = float(hi_all.sum() ** 2 / (hi_all ** 2).sum()) if hi_all.sum() > 0 else 0.0
+            counts["r99_hi_kpc"] = mass_radius(radius, hi_all)
+    rng = np.random.default_rng([cfg.seed, int(galaxy["subhalo"]), t])
+    if len(rows) > cfg.cap and cfg.raw:         # uniform: every row equally likely, exactly cap of them, in order
+        take = np.zeros(len(rows), dtype=bool)
+        take[rng.choice(len(rows), cfg.cap, replace=False)] = True
+    elif len(rows) > cfg.cap:
         if name == "dm":
             q = np.ones(len(rows))
         else:
-            m = _cat(mass, np.float64)
-            q = m / m.sum()
+            q = m_all / m_all.sum()
             if name == "gas" and hi_all.sum() > 0:
                 q = 0.5 * q + 0.5 * hi_all / hi_all.sum()
         pi = inclusion_probabilities(q, cfg.cap)
-        rng = np.random.default_rng([cfg.seed, int(galaxy["subhalo"]), t])
         take = rng.random(len(rows)) < pi
         wcorr = 1.0 / pi[take]
     else:
-        take, wcorr = np.ones(len(rows), dtype=bool), np.ones(len(rows))
+        take = np.ones(len(rows), dtype=bool)
+        wcorr = np.ones(len(rows))
+    counts[f"n_{name}_stored"] = int(take.sum())
     if two_pass:
         raw = _gather(snap, t, start, n, READ[name], rows[take], cfg.chunk_rows)
-        data = {f: _cat(v, np.float64) for f, v in raw.items()}
+        data = {f: raw_cat(f, v) for f, v in raw.items()}
     else:
-        data = {f: _cat(v, np.float64)[take] for f, v in raw.items()}
-    counts[f"n_{name}_stored"] = int(take.sum())
+        data = {f: raw_cat(f, v)[take] for f, v in raw.items()}
+    if cfg.raw:
+        return data, counts
     return convert(name, data, galaxy, u, wcorr), counts
 
 

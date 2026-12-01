@@ -146,6 +146,9 @@ def main() -> None:
     ap.add_argument("--combine", type=Path, help="also stack all pictures into this one PNG")
     args = ap.parse_args()
     cfg = Config.load(snapshot_dir(args.out, args.snap) / "config.json")
+    if cfg.raw:
+        sys.exit(f"tools/plot_clouds.py draws spheres of a derived store (such as v3); a raw store such as "
+                 f"{args.out} is drawn with galaxyclip3d.dataset.PointCloudDataset")
     index = read_table(snapshot_dir(args.out, args.snap) / "index.h5")
     k = f"r{cfg.train_radius:g}"
     usable = (index[f"n_stars_{k}"] >= cfg.min_particles) & (index[f"n_dm_{k}"] >= cfg.min_particles)

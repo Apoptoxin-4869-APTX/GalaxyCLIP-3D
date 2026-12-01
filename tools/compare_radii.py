@@ -170,6 +170,9 @@ def main() -> None:
     ap.add_argument("--root", type=Path, help="raw snapshot folder for radii beyond the stored sphere (default: the build's)")
     args = ap.parse_args()
     cfg = Config.load(snapshot_dir(args.out, args.snap) / "config.json")
+    if cfg.raw:
+        sys.exit(f"tools/compare_radii.py draws spheres of a derived store (such as v3); a raw store such as "
+                 f"{args.out} is drawn with galaxyclip3d.dataset.PointCloudDataset")
     radii = tuple(sorted(set(args.radii)))
     if len(radii) < 2 or radii[0] not in cfg.radii:
         sys.exit(f"give two or more radii, the smallest among {cfg.radii}")

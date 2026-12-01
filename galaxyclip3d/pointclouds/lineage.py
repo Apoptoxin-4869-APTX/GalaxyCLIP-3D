@@ -14,6 +14,10 @@ galaxies of snapshots 91 and 84, every one identical to its API branch). OUT/spl
 99's SubhaloGrNr, which turns a descendant into its halo after snapshot 99's raw data is gone. Units seen before keep
 their split; new units are dealt like the first snapshot's halos (select.assign_splits): with the dataset seed for the
 first snapshot of a dataset, with (seed, snapshot) for every later one.
+
+A dataset can start from another one's units with their test units moved to validation (tools/merge_splits.py, for
+the whole-galaxy dataset of Stage F): OUT/splits.h5 then also keeps each unit's earlier split as units/split_v3 (-1 for
+units added later), carried along whenever the file is rewritten, and every galaxy gets it as the column split_v3.
 """
 from __future__ import annotations
 
@@ -30,6 +34,7 @@ from .select import assign_splits
 
 Z0_SNAP = 99                       # TNG50-1's last snapshot, z = 0
 KEY_SCALE = 10 ** 10               # unit key = unit_snap * KEY_SCALE + unit_group (TNG50-1 has about 1e7 groups)
+CARRIED = ("split_v3",)            # per-unit columns kept when OUT/splits.h5 is rewritten (-1 for new units)
 
 
 # ---------------------------------------------------------------- main branches (cache: OUT/snap_NNN/lineage.h5)
@@ -217,8 +222,35 @@ def load_splits(out: Path) -> tuple[dict[int, tuple[int, int]], np.ndarray | Non
     return reg, z0
 
 
-def save_splits(out: Path, registry: dict[int, tuple[int, int]], z0_grnr: np.ndarray | None, splits_names) -> None:
+def load_unit_column(out: Path, name: str) -> dict[int, int] | None:
+    """{unit key: value} of a per-unit column of OUT/splits.h5 (e.g. split_v3), or None where it has none."""
+    path = Path(out) / "splits.h5"
+    if not path.exists():
+        return None
+    with h5py.File(path, "r") as f:
+        u = f["units"]
+        if name not in u:
+            return None
+        keys = unit_keys(u["unit_snap"][()], u["unit_group"][()])
+        return {int(k): int(v) for k, v in zip(keys, u[name][()])}
+
+
+def save_splits(out: Path, registry: dict[int, tuple[int, int]], z0_grnr: np.ndarray | None, splits_names,
+                attrs: dict | None = None, columns: dict[str, dict[int, int]] | None = None) -> None:
+    """Write OUT/splits.h5. Columns in CARRIED and the attribute 'merged' of the file being replaced are kept;
+    `columns` ({name: {unit key: value}}) sets per-unit columns instead, and `attrs` adds attributes. Units without a
+    value get -1."""
     keys = np.array(sorted(registry), dtype=np.int64)
+    carried, kept_attrs = {}, {}
+    for name in CARRIED:
+        old = load_unit_column(out, name)
+        if old is not None:
+            carried[name] = np.array([old.get(int(k), -1) for k in keys], dtype=np.int8)
+    for name, values in (columns or {}).items():
+        carried[name] = np.array([values.get(int(k), -1) for k in keys], dtype=np.int8)
+    if (Path(out) / "splits.h5").exists():
+        with h5py.File(Path(out) / "splits.h5", "r") as f:
+            kept_attrs = {k: f.attrs[k] for k in ("merged",) if k in f.attrs}
     tmp = Path(out) / "splits.h5.part"
     with h5py.File(tmp, "w") as f:
         u = f.create_group("units")
@@ -226,12 +258,16 @@ def save_splits(out: Path, registry: dict[int, tuple[int, int]], z0_grnr: np.nda
         u.create_dataset("unit_group", data=keys % KEY_SCALE)
         u.create_dataset("split", data=np.array([registry[int(k)][0] for k in keys], dtype=np.int8))
         u.create_dataset("assigned_at", data=np.array([registry[int(k)][1] for k in keys], dtype=np.int16))
+        for name, values in carried.items():
+            u.create_dataset(name, data=values)
         if z0_grnr is not None:
             f.create_dataset("z0/SubhaloGrNr", data=np.asarray(z0_grnr, dtype=np.int32), compression="gzip")
         f.attrs["splits"] = ",".join(splits_names)
         f.attrs["about"] = ("split per split unit = FoF halo (unit_group) at snapshot unit_snap: the z = 0 halo a "
                             "galaxy's SubLink main descendant branch ends in, else its own halo; z0/SubhaloGrNr = "
                             "snapshot 99's subhalo -> halo")
+        for k, v in {**kept_attrs, **(attrs or {})}.items():
+            f.attrs[k] = v
     os.replace(tmp, Path(out) / "splits.h5")
 
 

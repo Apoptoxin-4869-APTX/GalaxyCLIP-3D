@@ -6,7 +6,9 @@ apart (snapshot 99: about 500 of its 680 files; 679 files hold selected particle
 extracted per (galaxy, type): a block is extracted as soon as every file it spans is on disk, its result is saved in
 OUT/snap_NNN/staging/, and a file is deleted once every block that spans it is saved. Fetching the files in order then
 keeps only a few dozen of them on disk at a time (snapshot 99: at most 49 for the largest block, subhalo 0's stars).
-After the last block the shards are written exactly as tools/build_pointclouds.py writes them, from the staged blocks.
+After the last block the shards are written exactly as tools/build_pointclouds.py writes them, from the staged blocks;
+a shard's staged blocks are deleted as soon as it is written, so a snapshot never takes twice its size on disk, and a
+block whose shard exists is not extracted again.
 
 File 0 is fetched first and kept until the end: Snapshot() reads the header from it.
 """
@@ -28,7 +30,7 @@ from .config import Config
 from .extract import FIELDS, READ, TYPES, extract_type
 from .layout import shard_path, snapshot_dir
 from .snapshot import Snapshot
-from .store import write_shard
+from .store import units_attr, write_shard
 
 
 def subset_query(read: dict[str, list[str]] = READ) -> str:
@@ -78,8 +80,10 @@ def write_block(path: Path, arrays: dict[str, np.ndarray], counts: dict) -> None
 
 
 def read_block(path: Path, name: str) -> tuple[dict[str, np.ndarray], dict]:
+    """A staged block's arrays (the fields its store keeps: physical values or the snapshot's own) and counts."""
     with h5py.File(path, "r") as f:
-        arrays = {k: f[k][()] for k in FIELDS[name]}
+        fields = FIELDS[name] if all(k in f for k in FIELDS[name]) else READ[name]
+        arrays = {k: f[k][()] for k in fields}
         counts = json.loads(f.attrs["counts"])
     return arrays, counts
 
@@ -110,13 +114,17 @@ class Streamer:
     being fetched is assumed to take. `stop` (threading.Event) ends the run early: running extractions finish,
     nothing new starts. `tune()` (optional), called every `poll_s` seconds with the progress update, returns how many
     files to fetch in parallel: more threads start at once, threads above a lower number stop after their current
-    file."""
+    file. `progress_extra()` (optional) returns more values for the progress file, e.g. the downloads' retries.
+    The progress file is written every `progress_s` seconds (default: `poll_s`), the log line every `poll_s`."""
 
     def __init__(self, cfg: Config, table: dict[str, np.ndarray], file_offsets: np.ndarray, fetch, remove,
                  file_size, est_file_bytes: float, max_raw_bytes: float, fetch_workers: int, extract_workers: int,
                  stop: threading.Event, log=print, progress_path: Path | None = None,
-                 max_running_rows: int = 120_000_000, tune=None, poll_s: float = 30.0):
+                 max_running_rows: int = 120_000_000, tune=None, poll_s: float = 30.0, progress_extra=None,
+                 progress_s: float | None = None):
         self.cfg, self.table, self.fo = cfg, table, file_offsets
+        self.progress_extra = progress_extra
+        self.progress_s = float(poll_s if progress_s is None else progress_s)
         self.fetch, self.remove, self.file_size, self.est = fetch, remove, file_size, float(est_file_bytes)
         self.max_raw, self.n_fetch, self.n_extract = max_raw_bytes, int(fetch_workers), extract_workers
         self.stop, self.log, self.progress_path = stop, log, progress_path
@@ -127,8 +135,9 @@ class Streamer:
         out, snap = Path(cfg.out), int(cfg.snap)
         staging_dir(out, snap).mkdir(parents=True, exist_ok=True)
         blocks = plan_blocks(table, file_offsets)
-        self.todo = [b for b in blocks
-                     if not staging_path(out, snap, table["subhalo"][b.row], b.name).exists()]
+        written = {int(s) for s in np.unique(table["shard"]) if shard_path(out, snap, int(s)).exists()}
+        self.todo = [b for b in blocks if int(table["shard"][b.row]) not in written
+                     and not staging_path(out, snap, table["subhalo"][b.row], b.name).exists()]
         self.n_blocks, self.n_done0 = len(blocks), len(blocks) - len(self.todo)
         n_files = len(file_offsets)
         self.users: list[set] = [set() for _ in range(n_files)]     # pending blocks spanning each file
@@ -148,12 +157,18 @@ class Streamer:
         el = max(time.time() - self.stats["t0"], 1e-6)
         done = self.n_done0 + self.stats["extracted"]
         doc = {"snap": int(self.cfg.snap), "state": state, "updated": time.strftime("%Y-%m-%d %H:%M:%S"),
-               "blocks_total": self.n_blocks, "blocks_done": done, "files_needed": len(self.need),
+               "blocks_total": self.n_blocks, "blocks_done": done, "blocks_done_before": self.n_done0,
+               "files_needed": len(self.need),
                "files_fetched": self.stats["fetched"], "files_deleted": self.stats["deleted"],
                "files_on_disk": len(on_disk), "files_in_flight": len(inflight), "fetch_workers": self.n_fetch,
                "raw_bytes_on_disk": int(sum(self.file_size(j) for j in on_disk)),
                "fetched_bytes": int(self.stats["fetched_bytes"]), "elapsed_s": round(el),
                "speed_bytes_s": self.stats["fetched_bytes"] / el}
+        if self.progress_extra is not None:
+            try:
+                doc.update(self.progress_extra())
+            except Exception:                    # noqa: BLE001  (progress must never stop the run)
+                pass
         tmp = self.progress_path.with_name(self.progress_path.name + ".tmp")
         tmp.write_text(json.dumps(doc, indent=1))
         os.replace(tmp, self.progress_path)
@@ -238,12 +253,12 @@ class Streamer:
                 threads.append(t)
 
         add_fetchers()
-        tick = min(5.0, self.poll_s)
+        tick = min(5.0, self.poll_s, self.progress_s / 2)
         running = {}
         weight = [max(1, int(self.table[f"n_{b.name}_bound"][b.row])) for b in self.todo]
         running_w = 0
         remaining = len(self.todo)
-        last_progress = 0.0
+        last_progress = last_written = 0.0
         # spawn, not fork: the fetcher threads are already running
         with ProcessPoolExecutor(self.n_extract, mp_context=multiprocessing.get_context("spawn")) as pool:
             while remaining:
@@ -312,10 +327,15 @@ class Streamer:
                             add_fetchers()
                     with cond:
                         self.write_progress(on_disk, inflight, "streaming")
+                        last_written = time.time()
                         self.log(f"blocks {self.n_done0 + self.stats['extracted']:,}/{self.n_blocks:,}  files fetched "
                                  f"{self.stats['fetched']}/{len(self.need)}  on disk {len(on_disk)} "
                                  f"({raw_bytes() / 1e9:.0f} GB)  deleted {self.stats['deleted']}  "
                                  f"fetching threads {n_alive[0]}")
+                elif time.time() - last_written >= self.progress_s:     # the progress file more often than the log
+                    with cond:
+                        self.write_progress(on_disk, inflight, "streaming")
+                    last_written = time.time()
         with cond:
             cond.notify_all()
         for t in threads:
@@ -327,7 +347,8 @@ class Streamer:
 
 def assemble(cfg: Config, table: dict[str, np.ndarray], attrs: dict, log=print) -> int:
     """Write every missing shard of the selection's shard plan from the staged blocks, as
-    tools/build_pointclouds.build() writes it. Returns the number of shards written."""
+    tools/build_pointclouds.build() writes it, deleting each shard's staged blocks once it is written. Returns the
+    number of shards written."""
     out, snap = Path(cfg.out), int(cfg.snap)
     (snapshot_dir(out, snap) / "shards").mkdir(exist_ok=True)
     written = 0
@@ -348,7 +369,12 @@ def assemble(cfg: Config, table: dict[str, np.ndarray], attrs: dict, log=print) 
         galaxies = {k: v[rows] for k, v in table.items()}
         galaxies.update({k: np.asarray(v) for k, v in counts.items()})
         galaxies["row"] = np.arange(len(rows), dtype=np.int32)
+        if cfg.raw and "units" not in attrs:     # a raw shard carries the units its values need
+            attrs = {**attrs, "units": units_attr(Snapshot(cfg.root, snap).units)}
         write_shard(path, galaxies, particles, attrs)
         written += 1
+        for r in rows:                          # in the shard now (written atomically): free the space
+            for name in TYPES:
+                staging_path(out, snap, table["subhalo"][r], name).unlink(missing_ok=True)
     log(f"wrote {written} shards")
     return written

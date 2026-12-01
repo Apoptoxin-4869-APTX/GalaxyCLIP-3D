@@ -19,7 +19,10 @@ Writes OUT/snap_NNN/targets.h5: one row per galaxy, in the order of snap_NNN/ind
     r_vmax_kpc                  SubhaloVmaxRad, where the circular velocity peaks [kpc]
     n_dm_rvmax, n_dm_rvmax_stored   dark-matter particles inside R_vmax (sum of wcorr = the true count) and stored
                                 ones; NaN and 0 when R_vmax lies beyond the stored particles (extract_radius)
-  copied from the index: central, rhalf_star_kpc, vmax, mstar.
+  copied from the index: central, rhalf_star_kpc, vmax, mstar, and for whole galaxies r99_{stars,dm,gas,hi}_kpc (each
+  modality's extent, the scale of its clouds).
+For a dataset of whole galaxies (extract_radius null) the "sphere" is the whole galaxy: age_mean_gyr,
+log_mhi_sphere and log_mgas_sphere come from all its stored particles, and R_vmax always lies inside them.
 """
 from __future__ import annotations
 
@@ -111,9 +114,12 @@ def main() -> None:
         "g_minus_r": phot[:, G_BAND] - phot[:, R_BAND],
     }
 
-    radius = cfg.train_radius * index["rhalf_star_kpc"]
+    if cfg.full:            # whole galaxies: every stored particle
+        radius = extent = np.full(len(sub), np.inf)
+    else:
+        radius = cfg.train_radius * index["rhalf_star_kpc"]
+        extent = cfg.extract_radius * index["rhalf_star_kpc"]
     r_vmax = cat["SubhaloVmaxRad"][sub].astype(np.float64) * a / h
-    extent = cfg.extract_radius * index["rhalf_star_kpc"]
     items = []
     for s in np.unique(index["shard"]):
         pos = np.flatnonzero(index["shard"] == s)
@@ -127,6 +133,8 @@ def main() -> None:
                 age[j], mhi[j], mgas[j], n_dm[j], n_dm_stored[j] = ag, hi, gm, nd, ns
     t.update(age_mean_gyr=age, log_mhi_sphere=log10_floor(mhi, 1.0), log_mgas_sphere=log10_floor(mgas, 1.0),
              r_vmax_kpc=r_vmax, n_dm_rvmax=n_dm, n_dm_rvmax_stored=n_dm_stored)
+    if cfg.full:
+        t.update({f"r99_{m}_kpc": index[f"r99_{m}_kpc"] for m in ("stars", "dm", "gas", "hi")})
     write_table(sdir / "targets.h5", t, {"snapshot": args.snap, "sphere_radii": cfg.train_radius,
                                          "about": __doc__.split("Writes ")[1]})
     print(f"wrote {sdir / 'targets.h5'}: {len(sub):,} galaxies, {len(t) - 2} quantities")
