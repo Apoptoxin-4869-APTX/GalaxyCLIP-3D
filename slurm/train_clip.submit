@@ -53,6 +53,20 @@ sig_handler_USR1() {
 }
 trap 'sig_handler_USR1' USR1
 
+# One run, several submissions (e.g. to different GPU types, so it starts on whichever frees first): with RUN_ONCE=<name>
+# and --job-name=<name>, a job ends at once when another running job of that name started before it (or at the same
+# time with a lower job id). The submissions share the config's out_dir, so a later start resumes from latest.pt.
+if [[ -n "${RUN_ONCE:-}" ]]; then
+    mine=$(squeue -h -j "${SLURM_JOB_ID}" -o "%S")
+    while read -r jid jstart; do
+        [[ -z "${jid}" || "${jid}" == "${SLURM_JOB_ID}" ]] && continue
+        if [[ "${jstart}" < "${mine}" || ( "${jstart}" == "${mine}" && "${jid}" -lt "${SLURM_JOB_ID}" ) ]]; then
+            echo "[once] job ${jid} (started ${jstart}) already runs ${RUN_ONCE}: job ${SLURM_JOB_ID} ends here — $(date)"
+            exit 0
+        fi
+    done < <(squeue -h -u "${USER}" -n "${RUN_ONCE}" -t RUNNING -o "%A %S")
+fi
+
 echo "[clip] $(date) on $(hostname), job ${SLURM_JOB_ID:-none}, config ${CONFIG} $*"
 echo "[data] ${SOURCE_DATA}, ${WORKERS} loader workers"
 nvidia-smi --query-gpu=name,memory.total --format=csv,noheader

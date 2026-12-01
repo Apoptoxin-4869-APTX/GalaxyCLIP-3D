@@ -1,0 +1,29 @@
+{
+ "run_name": "stage_f",
+ "wandb": true,
+ "out_dir": "outputs/clip/stage_f/run",
+ "data": "/cluster/projects/ska/illustris/tng50-1.pointclouds/complete",
+ "radius": "full",
+ "positions": "kpc",
+ "velocities": "kms",
+ "position_unit_kpc": 100.0,
+ "velocity_unit_kms": 200.0,
+ "encoder": "pointnet",
+ "pointnet_widths": [
+  128,
+  256,
+  512,
+  1024
+ ],
+ "learn_temperature": true,
+ "epochs": 600,
+ "lr": 0.001,
+ "points": 4096,
+ "min_particles": 8192,
+ "modalities": [
+  "stars",
+  "dm",
+  "gas"
+ ],
+ "principal_axes": true
+}

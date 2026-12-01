@@ -342,6 +342,104 @@ print(f"PASS principal axes: the frame diagonalises the second moments (longest 
       f"turned on its own (the plain model's are not), with no extra parameters; in training mode each cloud gets one "
       f"of the 8 sign choices, {len(set(picks))} different ones over 12 draws")
 
+# ---------------------------------------------------------------- learned frame (learned canonicalization)
+from galaxyclip3d.models.clip import LearnedFrame, gram_schmidt  # noqa: E402
+gen = torch.Generator().manual_seed(6)
+u = torch.randn(5, 3, 3, generator=gen)
+gs = gram_schmidt(u)
+assert torch.allclose(gs.transpose(-1, -2) @ gs, torch.eye(3).expand(5, 3, 3), atol=1e-5), "orthonormal columns"
+assert torch.allclose(gs[..., 0], u[..., 0] / u[..., 0].norm(dim=-1, keepdim=True), atol=1e-6), "x along the first"
+mirrored = 0
+for mat in [o3(gen) for _ in range(3)]:
+    for m3 in (mat, -mat):
+        mirrored += int(torch.det(m3) < 0)
+        assert torch.allclose(gram_schmidt(m3 @ u), m3 @ gs, atol=1e-5), "the frame turns and mirrors with the vectors"
+assert mirrored == 3
+assert torch.isfinite(gram_schmidt(torch.zeros(2, 3, 3))).all() and not gram_schmidt(torch.zeros(2, 3, 3)).any()
+
+cl = torch.randn(3, 200, 8, generator=gen)
+cl[..., 0:3] *= LENGTHS
+cl[..., 0:3] += torch.tensor([1.5, -0.5, 0.8])     # lopsided: a point-symmetric cloud has no first-order direction
+cl[..., 3:6] += torch.tensor([-0.4, 0.9, 0.3])
+for pts in (64, 0):                                                    # a subset of points, and all of them
+    lf = LearnedFrame(2, (8, 16), (16, 32), points=pts).eval()
+    with torch.no_grad():
+        r0, c0 = lf.frame(cl), lf(cl)
+        assert torch.allclose(r0.transpose(-1, -2) @ r0, torch.eye(3).expand(3, 3, 3), atol=1e-5)
+        for mat in [o3(gen) for _ in range(2)]:
+            for m3 in (mat, -mat):
+                moved = turn(cl, m3)
+                assert torch.allclose(lf.frame(moved), m3 @ r0, atol=1e-4), "the frame turns with the cloud"
+                assert torch.allclose(lf(moved), c0, atol=1e-4), "in its frame the cloud is the same however it came"
+        assert torch.equal(c0[..., 6:], cl[..., 6:]), "the physical values are untouched"
+        assert torch.allclose(invariant_features(c0), invariant_features(cl), atol=1e-4), "a pure rotation or mirror"
+        zero = lf(torch.zeros(2, 50, 8))
+        assert torch.isfinite(zero).all() and not zero.any(), "a masked cloud stays all zeros"
+lf.points = 64
+lf.train()
+with torch.no_grad():
+    rt = [lf.frame(cl) for _ in range(3)]
+assert all(torch.allclose(r.transpose(-1, -2) @ r, torch.eye(3).expand(3, 3, 3), atol=1e-5) for r in rt)
+assert not torch.allclose(rt[0], rt[1]), "training mode: a new random subset of points each time"
+
+lf_kinds = (("pointnet", {}), ("pointnet2", {"sa_centres": (16, 4), "sa_neighbours": (8, 4),
+                                             "sa_widths": ((16, 16), (16, 32))}),
+            ("pointnext", {"nx_width": 8, "nx_centres": (32, 16, 8, 4), "nx_neighbours": (8, 8, 4, 4),
+                           "nx_widths": (16, 16, 32, 32), "nx_blocks": (1, 1, 0, 1)}),
+            ("patch", {"patch_centres": "radial"}))
+xb = {m: torch.randn(3, 200, d, generator=gen) for m, d in DIMS.items()}
+for v in xb.values():
+    v[..., 0:3] *= LENGTHS
+xb["gas"][1] = 0                                                       # a masked cloud
+for kind, extra in lf_kinds:
+    torch.manual_seed(0)
+    lm = MultiModalCLIP(DIMS, kind, embed_dim=16, encoder_dim=16, width=32, depth=1, heads=2, patches=16,
+                        patch_size=8, pointnet_widths=(16, 32), learned_frame=True, lf_widths=(8, 16),
+                        lf_scalar_widths=(16, 32), lf_points=64, **extra)
+    lm.eval()
+    with torch.no_grad():
+        e0 = lm(xb)
+        for _ in range(2):                                             # every modality turned on its own
+            e1 = lm({m: turn(v, o3(gen)) for m, v in xb.items()})
+            assert all(torch.allclose(e0[m], e1[m], atol=1e-4) for m in MODALITIES), f"{kind}: orientation leaked"
+    assert all(torch.isfinite(e0[m]).all() and torch.allclose(e0[m].norm(dim=1), torch.ones(3)) for m in MODALITIES)
+    lm.train()
+    loss, _ = masked_all_pairs_loss(lm(xb), torch.ones(3, 4, dtype=torch.bool), lm.temperature())
+    loss.backward()
+    grads = [p.grad for p in lm.frames.parameters()]
+    assert all(g is not None and torch.isfinite(g).all() for g in grads) and sum(g.abs().sum() for g in grads) > 0, \
+        f"{kind}: the loss trains the frame networks"
+lf_plain = LearnedFrame(2, (8, 16), (16, 32), points=0)
+lf_ckpt = LearnedFrame(2, (8, 16), (16, 32), points=0, checkpoint=True)
+lf_ckpt.load_state_dict(lf_plain.state_dict())
+direction = torch.tensor([1.0, -2.0, 0.5])
+outs = []
+for net in (lf_plain, lf_ckpt):
+    o = net(cl)
+    (o[..., 0:3] @ direction).square().mean().backward()
+    outs.append(o.detach())
+assert torch.allclose(outs[0], outs[1], atol=1e-6), "checkpointing gives the same frame"
+assert all(torch.allclose(a.grad, b.grad, atol=1e-6) for a, b in zip(lf_plain.parameters(), lf_ckpt.parameters())), \
+    "checkpointing gives the same gradients"
+for bad in (lambda: MultiModalCLIP(DIMS, "vn_pointnet", learned_frame=True),
+            lambda: MultiModalCLIP(DIMS, "pointnet", learned_frame=True, principal_axes=True),
+            lambda: MultiModalCLIP(DIMS, "pointnet", columns={m: [0, 1, 2] + list(range(6, d)) for m, d in DIMS.items()},
+                                   learned_frame=True),
+            lambda: LearnedFrame(1), lambda: LearnedFrame(3), lambda: LearnedFrame(2, (8,), (16, 32)),
+            lambda: LearnedFrame(2, points=2)):
+    try:
+        bad()
+        raise AssertionError("should be refused")
+    except ValueError:
+        pass
+print(f"PASS learned frame: Gram-Schmidt gives orthonormal frames that turn and mirror with their vectors ({mirrored} "
+      f"mirrored); the frame network's frame turns with the cloud, so the cloud in it is unchanged by turns and mirrors "
+      f"(with a subset of points and with all), physical values untouched, masked clouds stay zeros, training draws "
+      f"new subsets; with PointNet, PointNet++, PointNeXt and the patch transformer the model's eval embeddings are "
+      f"unchanged when every modality is turned on its own, and the loss reaches the frame networks; checkpointing "
+      f"gives the same frames and gradients; Vector Neurons, principal axes together, a frame without velocities and "
+      f"bad settings are refused")
+
 # ---------------------------------------------------------------- Vector Neurons
 from galaxyclip3d.models.encoders import VNBlock, VNPointNetEncoder, vn_leaky_relu, vn_rms  # noqa: E402
 gen = torch.Generator().manual_seed(4)
@@ -504,8 +602,9 @@ except SystemExit:
 print("PASS snapshots: training uses `snapshots` and validation `val_snapshots` (by default the same); an empty "
       "val_snapshots is refused")
 
+real_build = train_clip.build_datasets
 tmp = Path(tempfile.mkdtemp(prefix="clip_test_"))
-train_clip.build_datasets = lambda cfg: (Synthetic(96, 1, False), Synthetic(40, 2, True))
+train_clip.build_datasets = lambda cfg, stats=None: (Synthetic(96, 1, False), Synthetic(40, 2, True))
 common = ["encoder=\"pointnet\"", "pointnet_widths=[32,64]", "encoder_dim=64", "embed_dim=32", "batch_size=16",
           "workers=0", "eval_every=1", "warmup_epochs=1", "lr=3e-3", f"out_dir=\"{tmp / 'run'}\"", "amp=\"none\""]
 train_clip.main(["--set", *common, "epochs=3"])
@@ -544,12 +643,25 @@ for bad in (['encoder="pointnet3"'], ['sa_sampling="random"'], ['encoder="pointn
             ['encoder="pointnet2"', "sa_neighbours=[8]"], ['encoder="pointnext"', "nx_blocks=[1,1]"],
             ['encoder="pointnext"', "nx_centres=[8,16,4,2]"], ['encoder="pointnext"', "nx_expansion=0"],
             ['encoder="vn_pointnet"', "vn_widths=[8]"], ['encoder="vn_pointnet"', "vn_widths=[0,8,8,8]"],
-            ['encoder="vn_pointnet"', "principal_axes=true"], ['encoder="vn_pointnet"', "pointnet_checkpoint=true"]):
+            ['encoder="vn_pointnet"', "principal_axes=true"], ['encoder="vn_pointnet"', "pointnet_checkpoint=true"],
+            ['encoder="vn_pointnet"', "learned_frame=true"], ["learned_frame=true", "principal_axes=true"],
+            ["learned_frame=true", "lf_widths=[8,8]"], ["learned_frame=true", "lf_points=2"],
+            ["learned_frame=true", 'inputs="no_velocities"'], ["lf_checkpoint=true"]):
     try:
         train_clip.TrainConfig.from_file(None, bad)
         raise AssertionError(f"{bad} should be refused")
     except SystemExit:
         pass
+train_clip.main(["--set", *common, "epochs=1", "learned_frame=true", "lf_widths=[8]", "lf_scalar_widths=[16]",
+                 "lf_points=32", f"out_dir=\"{tmp / 'learned'}\""])
+lh = json.loads((tmp / "learned" / "history.json").read_text())
+assert len(lh["val"]) == 2 and all(np.isfinite(lh["train_loss"])), "a learned-frame run trains and validates"
+lf_dict = json.loads((tmp / "learned" / "config.json").read_text())
+lf_model = train_clip.build_model(train_clip.TrainConfig(**lf_dict))
+lf_model.load_state_dict(load_checkpoint(tmp / "learned" / "best.pt")["model_state_dict"])
+assert lf_dict["learned_frame"] is True and lf_model.frames is not None and lf_model.frames["dm"].points == 32
+older_lf = train_clip.TrainConfig(**{k: v for k, v in lf_dict.items() if not k.startswith(("learned_frame", "lf_"))})
+assert train_clip.build_model(older_lf).frames is None, "configs written before the option: no frame network"
 train_clip.main(["--set", *common, "epochs=1", "principal_axes=true", f"out_dir=\"{tmp / 'principal'}\""])
 pr = json.loads((tmp / "principal" / "history.json").read_text())
 assert len(pr["val"]) == 2 and all(np.isfinite(pr["train_loss"])), "a principal-axes run trains and validates"
@@ -560,7 +672,7 @@ assert pr_dict["principal_axes"] is True and pr_model.principal_axes
 older = train_clip.TrainConfig(**{k: v for k, v in pr_dict.items() if k != "principal_axes"})
 assert older.principal_axes is False and not train_clip.build_model(older).principal_axes, "older runs: off"
 keep = train_clip.build_datasets
-train_clip.build_datasets = lambda cfg: (Synthetic(96, 1, True), Synthetic(40, 2, True))   # the same clouds each run
+train_clip.build_datasets = lambda cfg, stats=None: (Synthetic(96, 1, True), Synthetic(40, 2, True))   # the same clouds each run
 train_clip.main(["--set", *common, "epochs=1", f"out_dir=\"{tmp / 'pn_plain'}\""])
 train_clip.main(["--set", *common, "epochs=1", "pointnet_checkpoint=true", f"out_dir=\"{tmp / 'pn_redo'}\""])
 train_clip.build_datasets = keep
@@ -679,7 +791,7 @@ class Without(torch.utils.data.Dataset):
         return item
 
 
-train_clip.build_datasets = lambda cfg: (Without(Synthetic(96, 1, False), "hi"), Without(Synthetic(40, 2, True), "hi"))
+train_clip.build_datasets = lambda cfg, stats=None: (Without(Synthetic(96, 1, False), "hi"), Without(Synthetic(40, 2, True), "hi"))
 train_clip.main(["--set", *common, "epochs=2", 'modalities=["gas","stars","dm"]', f"out_dir=\"{tmp / 'stage_e'}\""])
 se = json.loads((tmp / "stage_e" / "history.json").read_text())
 assert set(se["pair_loss"][0]) == {"stars-dm", "stars-gas", "dm-gas"}, "only the pairs of the kept modalities"
@@ -715,5 +827,136 @@ print("PASS Stage E: a run without HI trains and scores only stars, dark matter 
       "directions), reloads with three encoders and scores the same with the Phase D helpers; a four-modality run "
       "scored without HI keeps its numbers for the other directions; too few, unknown or repeated modalities, a "
       "threshold below the points and a stars anchor without stars are refused")
+# ---------------------------------------------------------------- Stage F: whole galaxies with a size input
+class WithSize(torch.utils.data.Dataset):
+    """Items with a last log_size column per cloud (the same for every point, zero for an empty cloud), as
+    PointCloudDataset(radius="full", size_input=True) returns them."""
+
+    def __init__(self, ds):
+        self.ds = ds
+
+    def __len__(self):
+        return len(self.ds)
+
+    def __getitem__(self, i):
+        item = dict(self.ds[i])
+        for m in MODALITIES:
+            c = item[m]
+            size = torch.full((c.shape[0], 1), float(np.log10(2 + i % 5))) if c.any() else torch.zeros(c.shape[0], 1)
+            item[m] = torch.cat([c, size], dim=1)
+        return item
+
+
+from galaxyclip3d.pointclouds.sampling import cloud_features                           # noqa: E402
+seen.clear()
+train_clip.PointCloudDataset = lambda root, split, **kw: seen.append((split, kw["radius"], kw["size_input"]))
+real_build(train_clip.TrainConfig.from_file(None, ['radius="full"', "size_input=true"]))
+real_build(train_clip.TrainConfig.from_file(None, []))
+train_clip.PointCloudDataset = real_dataset
+assert seen == [("train", "full", True), ("val", "full", True), ("train", 5.0, False), ("val", 5.0, False)], seen
+train_clip.build_datasets = lambda cfg, stats=None: (WithSize(Synthetic(96, 1, False)), WithSize(Synthetic(40, 2, True)))
+sized = ['radius="full"', "size_input=true"]
+train_clip.main(["--set", *common, *sized, "epochs=2", f"out_dir=\"{tmp / 'stage_f'}\""])
+sf_cfg, sf_model, _ = load_run(tmp / "stage_f")
+assert sf_cfg.radius == "full" and sf_cfg.size_input
+assert all(sf_model.encoders[m].point_mlp[0].in_features == len(FEATURES[m]) + 1 for m in MODALITIES), \
+    "every encoder one input wider"
+hide = 'drop_inputs=["stars.log_size","dm.log_size","gas.log_size","hi.log_size"]'
+train_clip.main(["--set", *common, *sized, hide, "epochs=1", f"out_dir=\"{tmp / 'stage_f_nosize'}\""])
+_, ns_model, _ = load_run(tmp / "stage_f_nosize")
+assert all(ns_model.encoders[m].point_mlp[0].in_features == len(FEATURES[m]) for m in MODALITIES), \
+    "log_size hidden again: the encoders see the columns of a run without it"
+xb = next(iter(torch.utils.data.DataLoader(WithSize(Synthetic(8, 3, True)), 8)))
+a = ns_model({m: xb[m] for m in MODALITIES})
+xb2 = {m: xb[m].clone() for m in MODALITIES}
+for m in MODALITIES:
+    xb2[m][..., -1] += 3.0
+b = ns_model(xb2)
+assert all(torch.allclose(a[m], b[m]) for m in MODALITIES), "a hidden log_size changes nothing"
+b2 = sf_model(xb2)
+assert any(not torch.allclose(sf_model({m: xb[m] for m in MODALITIES})[m], b2[m]) for m in MODALITIES), \
+    "a seen log_size matters"
+train_clip.main(["--set", *common, *sized, "epochs=1", "principal_axes=true", f"out_dir=\"{tmp / 'stage_f_pa'}\""])
+x = WithSize(Synthetic(4, 5, True))[0]["stars"].unsqueeze(0)
+assert torch.equal(principal_frame(x)[..., -1], x[..., -1]), "principal axes leave log_size alone"
+assert cloud_features("dm", True) == FEATURES["dm"] + ("log_size",) and input_columns("dm", "no_scalars", True) == \
+    list(range(6)) and input_columns("dm", "all", True) == list(range(7))
+assert train_clip.TrainConfig.from_file(None, []).size_input is False, "older configs: no size input"
+for bad in (["size_input=true"], ['drop_inputs=["stars.log_size"]'], ['radius="half"'],
+            ['radius="full"', 'dm_aperture="vmax"'], [*sized, 'drop_inputs=["stars.size"]']):
+    try:
+        train_clip.TrainConfig.from_file(None, bad)
+        raise AssertionError(f"{bad} should be refused")
+    except SystemExit:
+        pass
+# raw stores: positions and velocities reach the datasets, validation gets the training statistics, the run saves
+# them (file and checkpoints), reuses them on resume, and evaluation standardizes with them
+seen.clear()
+
+
+class FakeSet:
+    def __init__(self, split, kw):
+        self.stats = kw["stats"] if kw["stats"] is not None else {"stars": {"age": {"mean": 1.0, "std": 2.0}}}
+        seen.append((split, kw["positions"], kw["velocities"], kw["stats"], kw["position_unit_kpc"],
+                     kw["velocity_unit_kms"]))
+
+
+train_clip.PointCloudDataset = lambda root, split, **kw: FakeSet(split, kw)
+tr_, va_ = real_build(train_clip.TrainConfig.from_file(None, ['radius="full"', 'positions="kpc"', 'velocities="kms"',
+                                                              "position_unit_kpc=100", "velocity_unit_kms=200"]))
+assert seen == [("train", "kpc", "kms", None, 100, 200), ("val", "kpc", "kms", tr_.stats, 100, 200)], \
+    "val gets the training statistics, and both the fixed units"
+train_clip.PointCloudDataset = real_dataset
+
+
+class StatsSet(torch.utils.data.Dataset):
+    """Synthetic galaxies carrying statistics, as PointCloudDataset does."""
+
+    def __init__(self, ds, stats):
+        self.ds, self.stats = ds, stats
+
+    def __len__(self):
+        return len(self.ds)
+
+    def __getitem__(self, i):
+        return self.ds[i]
+
+
+given = []
+stats_a = {"stars": {"age": {"mean": 3.0, "std": 1.5}}}
+train_clip.build_datasets = lambda cfg, stats=None: (given.append(stats) or StatsSet(Synthetic(96, 1, False),
+                                                                                       stats or stats_a),
+                                                     StatsSet(Synthetic(40, 2, True), stats or stats_a))
+train_clip.main(["--set", *common, "epochs=1", 'positions="kpc"', f"out_dir=\"{tmp / 'stage_f_raw'}\""])
+assert json.loads((tmp / "stage_f_raw" / "feature_stats.json").read_text()) == stats_a and given == [None]
+assert load_checkpoint(tmp / "stage_f_raw" / "best.pt")["feature_stats"] == stats_a
+assert load_checkpoint(tmp / "stage_f_raw" / "latest.pt")["feature_stats"] == stats_a
+train_clip.main(["--set", *common, "epochs=2", 'positions="kpc"', f"out_dir=\"{tmp / 'stage_f_raw'}\""])
+assert given == [None, stats_a], "a resumed run standardizes with its saved statistics"
+rcfg, _, _ = load_run(tmp / "stage_f_raw")
+assert rcfg.feature_stats == str(tmp / "stage_f_raw" / "feature_stats.json") and rcfg.positions == "kpc"
+import galaxyclip3d.evaluation as evaluation_mod                                        # noqa: E402
+got = []
+real_eval_ds = evaluation_mod.PointCloudDataset
+evaluation_mod.PointCloudDataset = lambda root, split, **kw: got.append(kw)
+evaluation_mod.run_dataset(rcfg, "val")
+evaluation_mod.PointCloudDataset = real_eval_ds
+assert got[0]["stats"] == stats_a and got[0]["positions"] == "kpc", "evaluation standardizes as the run did"
+assert got[0]["position_unit_kpc"] == 1.0 and got[0]["velocity_unit_kms"] == 1.0, "evaluation uses the run's units"
+for bad in (['positions="unit"'], ['velocities="c"'], ['radius="full"', "size_input=true", 'positions="kpc"'],
+            ["position_unit_kpc=0"], ["velocity_unit_kms=-200"]):
+    try:
+        train_clip.TrainConfig.from_file(None, bad)
+        raise AssertionError(f"{bad} should be refused")
+    except SystemExit:
+        pass
+print("PASS Stage F, raw stores: positions and velocities reach the datasets and validation gets the training "
+      "statistics; the run saves them (feature_stats.json, best.pt, latest.pt), reuses them on resume, and "
+      "load_run + run_dataset standardize with them; unknown positions or velocities and size_input with kpc are "
+      "refused")
+print("PASS Stage F: radius full and size_input reach the datasets; a run with the size input trains, reloads with "
+      "every encoder one input wider, and hiding log_size (drop_inputs) restores the plain widths and makes it "
+      "irrelevant; principal axes leave it alone; size_input at a sphere, log_size without it, an unknown radius "
+      "and a dark-matter aperture with whole galaxies are refused")
 shutil.rmtree(tmp, ignore_errors=True)
 print("ALL TESTS PASSED")

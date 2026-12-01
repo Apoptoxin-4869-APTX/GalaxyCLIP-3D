@@ -25,7 +25,7 @@ from galaxyclip3d.pointclouds.sampling import FEATURES, MODALITIES, draw, random
 from galaxyclip3d.pointclouds.layout import read_table, shard_path, snapshot_dir      # noqa: E402
 from galaxyclip3d.pointclouds.select import assign_splits, select, shard_plan         # noqa: E402
 from galaxyclip3d.pointclouds.snapshot import Snapshot, read_catalog                  # noqa: E402
-from galaxyclip3d.pointclouds.store import Shard, write_shard                         # noqa: E402
+from galaxyclip3d.pointclouds.store import Shard, units_attr, write_shard             # noqa: E402
 
 H, BOX = 0.6774, 1000.0
 TMP = Path(tempfile.mkdtemp(prefix="pc_test_"))
@@ -107,8 +107,11 @@ def make_snapshot(root: Path, snap: int = 99, time_a: float = 1.0, subhalos=SUBH
     gdir.mkdir(parents=True)
     with h5py.File(gdir / f"fof_subhalo_tab_{snap:03d}.0.hdf5", "w") as f:
         f.create_group("Header").attrs.update(dict(Ngroups_ThisFile=len(GROUP_FIRST), Nsubgroups_ThisFile=len(subhalos),
-                                                   Redshift=1 / time_a - 1, Time=time_a))
-        f.create_group("Group").create_dataset("GroupFirstSub", data=np.array(GROUP_FIRST, np.int32))
+                                                   Redshift=1 / time_a - 1, Time=time_a, HubbleParam=H))
+        gg = f.create_group("Group")
+        gg.create_dataset("GroupFirstSub", data=np.array(GROUP_FIRST, np.int32))
+        gg.create_dataset("Group_M_Crit200", data=np.array([100.0, 10.0, 20.0, 5.0, 5.0], np.float32))  # for targets
+        gg.create_dataset("Group_R_Crit200", data=np.array([200.0, 80.0, 100.0, 60.0, 60.0], np.float32))
         sg = f.create_group("Subhalo")
         rh = np.zeros((len(subhalos), 6), np.float32)
         rh[:, 4] = [s[3] for s in subhalos]
@@ -123,6 +126,17 @@ def make_snapshot(root: Path, snap: int = 99, time_a: float = 1.0, subhalos=SUBH
         sg.create_dataset("SubhaloPos", data=np.array([s[1] for s in subhalos], np.float32))
         sg.create_dataset("SubhaloVel", data=np.tile(np.array([100.0, 100.0, 100.0], np.float32), (len(subhalos), 1)))
         sg.create_dataset("SubhaloVmax", data=np.array([150.0, 80.0, 120.0, 50.0, 60.0, 60.0], np.float32))
+        n_sub = len(subhalos)                       # the rest only for tools/build_targets.py (no random numbers)
+        sg.create_dataset("SubhaloMassType", data=(lens * np.array([5.76e-6, 3.07e-5, 0, 0, 4.4e-6, 0])).astype(np.float32))
+        sg.create_dataset("SubhaloSFR", data=np.array([0.5, 0.0, 1.0, 0.0, 0.1, 0.1], np.float32))
+        for k in ("SubhaloStarMetallicity", "SubhaloGasMetallicity"):
+            sg.create_dataset(k, data=np.full(n_sub, 0.01, np.float32))
+        sg.create_dataset("SubhaloVelDisp", data=np.array([100.0, 60.0, 80.0, 40.0, 50.0, 50.0], np.float32))
+        sg.create_dataset("SubhaloSpin", data=np.full((n_sub, 3), 100.0, np.float32))
+        sg.create_dataset("SubhaloStellarPhotometrics", data=np.tile(np.array([-19, -20, -21, -22, -20, -20.7, -21, -21],
+                                                                               np.float32), (n_sub, 1)))
+        sg.create_dataset("SubhaloBHMass", data=np.full(n_sub, 1e-4, np.float32))
+        sg.create_dataset("SubhaloVmaxRad", data=np.array([20.0, 10.0, 15.0, 8.0, 8.0, 8.0], np.float32))
     starts = np.vstack([np.zeros(6, np.int64), np.cumsum(lens, axis=0)[:-1]])
     odir = root / "offsets"
     odir.mkdir(exist_ok=True)
@@ -769,6 +783,659 @@ print(f"PASS download settings while running: the settings file is validated (ba
       f"file changes nothing, a removed setting falls back to the command line); the streamer follows tune() "
       f"({res['need']} pretend files: 1, then up to {max(a for _, a in starts)}, then at most {max(late)} at a time) "
       f"and still builds the classic shards")
+
+# ---------------------------------------------------------------- whole galaxies (Stage F): extraction, own scales
+from galaxyclip3d.pointclouds.config import FULL                                        # noqa: E402
+from galaxyclip3d.pointclouds.extract import mass_radius                               # noqa: E402
+from galaxyclip3d.pointclouds.sampling import cloud_features, standardize              # noqa: E402
+
+for bad in (dict(train_radius=FULL), dict(split=(0.5, 0.3)), dict(split=(0.4, 0.2, 0.2, 0.2)),
+            dict(extract_radius=None, train_radius=4.0)):
+    try:
+        dataclasses.replace(cfg, **bad)
+        raise AssertionError(f"{bad} must be refused")
+    except ValueError:
+        pass
+cfg_f = dataclasses.replace(cfg, extract_radius=None, train_radius=FULL, split=(0.8, 0.2), out=str(TMP / "out_full"))
+assert cfg_f.full and not cfg_f.has_test and not cfg.full and cfg.has_test
+assert Config.from_dict(json.loads(cfg_f.to_json())) == cfg_f, "the settings survive their JSON file"
+assert dataclasses.replace(cfg, extract_radius=None).train_radius == 5.0, "a fixed training sphere stays possible"
+
+
+def truth_radii(tr, s, t, scale=1.0):
+    """(radii in kpc, masses, neutral fractions) of every bound particle of subhalo s, type t (wind removed)."""
+    d = region_truth(tr, s, t, np.inf, scale)
+    r = np.linalg.norm(ph.relative_positions(d["Coordinates"], SUBHALOS[s][1], BOX) * scale / H, axis=1)
+    return r, d.get("Masses"), d.get("NeutralHydrogenAbundance")
+
+
+rows99 = {s: {k: v[i] for k, v in table.items()} for i, s in enumerate(table["subhalo"])}
+f0, f1, f2 = (extract(snap, cfg_f, rows99[s]) for s in (0, 1, 2))
+for s, f, e in ((0, f0, e0), (1, f1, e1), (2, f2, e2)):
+    for t, name in ((0, "gas"), (1, "dm"), (4, "stars")):
+        r, m, x = truth_radii(truth, s, t)
+        c = f["counts"]
+        assert c[f"n_{name}_full"] == len(r), (s, name, "every bound particle counts (wind cells removed)")
+        assert all(c[f"n_{name}_r{k:g}"] == e["counts"][f"n_{name}_r{k:g}"] for k in cfg.radii), "sphere counts kept"
+        assert c[f"n_{name}_stored"] == min(len(r), c[f"n_{name}_stored"]) and \
+            (c[f"n_{name}_stored"] == len(r) if len(r) <= cfg.cap else abs(c[f"n_{name}_stored"] - cfg.cap) < 250)
+        if len(r):
+            w = np.ones(len(r)) if name == "dm" else m.astype(np.float64)
+            assert np.isclose(c[f"r99_{name}_kpc"], mass_radius(r, w), rtol=1e-9), (s, name, "r99 by mass or number")
+            assert abs((r <= c[f"r99_{name}_kpc"]).astype(float) @ w / w.sum() - 0.99) < 0.01
+            assert np.isclose(c[f"rmax_{name}_kpc"], r.max(), rtol=1e-9)
+            assert np.linalg.norm(f[name]["pos"], axis=1).max() <= c[f"rmax_{name}_kpc"] * 1.0001
+        else:
+            assert np.isnan(c[f"r99_{name}_kpc"]) and len(f[name]["pos"]) == 0
+        if name == "gas" and len(r):
+            hi = m.astype(np.float64) * x
+            assert np.isclose(c["r99_hi_kpc"], mass_radius(r, hi), rtol=1e-9), "HI extent by neutral-hydrogen mass"
+            assert np.isclose(c["hi_eff_full"], hi.sum() ** 2 / (hi ** 2).sum(), rtol=1e-6)
+assert f2["counts"]["n_gas_full"] == 2500 > f2["counts"]["n_gas_r10"], "gas beyond 10 R1/2 is kept now"
+assert np.all(f2["gas"]["wcorr"] == 1) and f2["counts"]["n_gas_stored"] == 2500, "below the cap: everything, unweighted"
+assert np.isnan(f1["counts"]["r99_hi_kpc"]) and f1["counts"]["hi_eff_full"] == 0.0, "no gas, no HI extent"
+r_all, m_all, _ = truth_radii(truth, 0, 4)
+est = (f0["stars"]["mass"] * f0["stars"]["wcorr"]).sum()
+assert abs(est / (m_all.astype(np.float64).sum() * 1e10 / H) - 1) < 0.03, "capped whole galaxy: mass kept unbiased"
+print("PASS whole galaxies, extraction: every bound particle up to the cap (wind removed), sphere counts unchanged, "
+      "gas beyond 10 R1/2 kept, r99 by mass (stars, gas), number (dark matter) and HI mass equal to a direct "
+      "computation, rmax the farthest particle, capped mass unbiased; bad settings refused")
+
+path_f = TMP / "shard_full.h5"
+write_shard(path_f, gal, [f0, f1, f2], {"config": cfg_f.to_json()})
+shf = Shard(path_f)
+for i, f in enumerate((f0, f1, f2)):
+    parts = {t: shf.particles(i, t) for t in ("stars", "dm", "gas")}
+    scale = {m: f["counts"][f"r99_{m}_kpc"] for m in MODALITIES}
+    cs = draw(parts, None, 150.0, cfg.budget, np.random.default_rng(4), rotate=False, scale_kpc=scale, size_input=True)
+    cn = draw(parts, None, 150.0, cfg.budget, np.random.default_rng(4), rotate=False, scale_kpc=scale)
+    for m in MODALITIES:
+        assert cs[m].shape == (cfg.budget, len(FEATURES[m]) + 1) and cloud_features(m, True)[-1] == "log_size"
+        assert np.array_equal(cs[m][:, :-1], cn[m]), "log_size is only appended"
+        if not np.isfinite(scale[m]):
+            assert not cs[m].any(), (i, m, "nothing to draw: all zeros")
+            continue
+        assert np.allclose(cs[m][:, -1], np.log10(scale[m])), (i, m)
+        inside = (np.linalg.norm(cs[m][:, :3], axis=1) <= 1).mean()
+        assert inside >= (0.95 if m in ("stars", "dm") else 0.9), (i, m, inside)
+        src = "gas" if m == "hi" else m
+        if m in ("stars", "dm"):
+            assert np.linalg.norm(cs[m][:, :3], axis=1).max() * scale[m] <= f["counts"][f"rmax_{src}_kpc"] * 1.0001
+cut = draw({t: shf.particles(0, t) for t in ("stars", "dm", "gas")}, 5.0 * rows99[0]["rhalf_star_kpc"], 150.0,
+           cfg.budget, np.random.default_rng(3))
+assert all(np.linalg.norm(cut[m][:, :3], axis=1).max() <= 1 + 1e-6 for m in ("stars", "dm")) and cut["dm"].shape == \
+    (cfg.budget, len(FEATURES["dm"])), "a sphere can still be cut from whole-galaxy shards"
+stats_f = {m: {f: {"mean": 1.0, "std": 2.0} for f in cloud_features(m, True)} for m in MODALITIES}
+z = standardize(cs, stats_f, size_input=True)
+assert np.allclose(z["dm"][:, -1], (cs["dm"][:, -1] - 1.0) / 2.0) and np.array_equal(z["dm"][:, :6], cs["dm"][:, :6])
+try:
+    standardize(cs, json.loads(json.dumps({m: {f: v for f, v in stats_f[m].items() if f != "log_size"}
+                                           for m in MODALITIES})), size_input=True)
+    raise AssertionError("statistics without log_size must be refused with size_input")
+except KeyError:
+    pass
+shf.close()
+print("PASS whole galaxies, sampling: no cut, each cloud scaled by its own r99 (at least 95% of the stars and dark "
+      "matter inside the unit sphere, none beyond rmax), log_size = log10(r99) appended as the last column and "
+      "standardized, empty modalities all zeros; a sphere can still be cut from whole-galaxy shards")
+
+# merged splits: start from `out` (train / val / test units), test moved to val, the old split kept as split_v3
+out_f = Path(cfg_f.out)
+cfg_f_path = TMP / "cfg_full.json"
+cfg_f_path.write_text(cfg_f.to_json())
+log = run(REPO / "tools" / "merge_splits.py", "--from", out, "--to", out_f)
+reg_out, _ = lineage.load_splits(out)
+reg_f, z0_f = lineage.load_splits(out_f)
+v3 = lineage.load_unit_column(out_f, "split_v3")
+assert set(reg_f) == set(reg_out) and v3 == {k: c for k, (c, _) in reg_out.items()}
+assert all(reg_f[k][0] == (1 if c == 2 else c) for k, (c, _) in reg_out.items()) and 2 in v3.values()
+assert "nothing changed" in run(REPO / "tools" / "merge_splits.py", "--from", out, "--to", out_f)
+status_md, slog = TMP / "STATUS.md", TMP / "full_rebuild.log"
+for sn, br in ((99, "branches_99.json"), (91, "branches_91.json")):
+    txt = run(REPO / "tools" / "stream_snapshot.py", "run", "--config", cfg_f_path, "--snap", sn,
+              "--source", f"local:{TMP / 'snap'}", "--raw", TMP / "raw_full", "--branches", TMP / br,
+              "--extract-workers", 2, "--min-free-gb", 0, "--frozen-budgets", cfg.budget // 2,
+              "--status-file", status_md, "--status-every", 1, "--status-log", slog, "--status-title", "Test build",
+              "--status-snaps", 99, 91)
+    slog.write_text(txt)
+    assert f"=== snapshot {sn} finished" in txt and "no problems" in txt, txt[-3000:]
+    p = subprocess.run([sys.executable, "-s", str(REPO / "tools" / "merge_splits.py"), "--from", str(out), "--to",
+                        str(out_f)], capture_output=True, text=True)
+    assert p.returncode != 0 and "selected snapshots" in p.stderr, "merging after a selection is refused"
+    sel_o, sel_f = read_table(snapshot_dir(out, sn) / "selection.h5"), read_table(snapshot_dir(out_f, sn) / "selection.h5")
+    assert np.array_equal(sel_o["subhalo"], sel_f["subhalo"]), "the same galaxies"
+    assert np.array_equal(sel_f["split_v3"], sel_o["split"]) and np.array_equal(sel_f["split"],
+                                                                               np.minimum(sel_o["split"], 1))
+    ph_f = json.loads((snapshot_dir(out_f, sn) / "stream_phase.json").read_text())
+    assert ph_f["phase"] == "done" and abs(ph_f["redshift"] - (0.0 if sn == 99 else 1 / A_91 - 1)) < 1e-9
+every_f = read_table(out_f / "index.h5")
+for col in ("n_stars_full", "n_dm_full", "n_gas_full", "hi_eff_full", "split_v3", *(f"r99_{m}_kpc" for m in MODALITIES),
+            *(f"rmax_{t}_kpc" for t in ("stars", "dm", "gas"))):
+    assert col in every_f, col
+assert set(every_f["split"].tolist()) <= {0, 1} and (every_f["split_v3"] == 2).any()
+for sn in (99, 91):
+    fz = snapshot_dir(out_f, sn) / "frozen"
+    assert sorted(p_.name for p_ in fz.glob("*.h5")) == ["val_full.h5", f"val_full_p{cfg.budget // 2}.h5"], \
+        "frozen validation clouds only (no test split), at the dataset's and the extra point count"
+    with h5py.File(fz / "val_full.h5", "r") as f:
+        assert f["dm"].shape[2] == len(FEATURES["dm"]) + 1 and json.loads(f.attrs["features"])["dm"][-1] == "log_size"
+stats_full = json.loads((out_f / "feature_stats.json").read_text())
+assert all("log_size" in stats_full[m] for m in MODALITIES) and stats_full["_meta"]["radius"] == FULL
+summary_f = json.loads((out_f / "snapshots.json").read_text())
+assert set(summary_f["99"]["split_galaxies"]) == {"train", "val"} and "usable_full" in summary_f["99"]
+page = status_md.read_text()
+assert page.startswith("# Test build") and "| 99 | 0.00 | done" in page and "| 91 | 0.11 | done" in page, page
+assert "2 of 2 snapshots done" in page and "Last problem line in the log" in page, page
+import threading                                                                        # noqa: E402
+from build_pointclouds import load_snapshot_build                                      # noqa: E402
+from galaxyclip3d.pointclouds.stream import Streamer                                   # noqa: E402
+cfg99, table99 = load_snapshot_build(out_f, 99, str(TMP / "snap"))
+with h5py.File(TMP / "snap" / "offsets" / "offsets_099.hdf5", "r") as f:
+    fo99 = f["FileOffsets/SnapByType"][()]
+
+
+def pending():
+    return Streamer(cfg99, table99, fo99, lambda j: True, lambda j: None, lambda j: 0.0, 1.0, 1e12, 1, 1,
+                    threading.Event(), print).todo
+
+
+assert not pending(), "every shard written: nothing to extract again, although the staged blocks are deleted"
+gone = shard_path(out_f, 99, 0)
+kept_bytes = gone.read_bytes()
+gone.unlink()
+assert pending() and {int(table99["shard"][b.row]) for b in pending()} == {0}, "only the missing shard's blocks"
+gone.write_bytes(kept_bytes)
+shutil.rmtree(snapshot_dir(out_f, 99) / "staging", ignore_errors=True)
+# the status page every few seconds: the log is read incrementally, several writers never meet, and the streamer
+# records its progress more often than it logs
+lp = TMP / "problems.log"
+lp.write_text("first line\nall good\n")
+stream_snapshot._SCANNED.clear()
+assert stream_snapshot.last_problem(lp) == ""
+with open(lp, "a") as f:
+    f.write("file 3: attempt 2 failed (HTTP 504); retrying in 30 s\nextracting subhalo 7 dm failed: OSError: boom\n")
+assert stream_snapshot.last_problem(lp) == "extracting subhalo 7 dm failed: OSError: boom", "new lines are read"
+with open(lp, "a") as f:
+    f.write("blocks 5/10\nan unfinished line: error")
+assert stream_snapshot.last_problem(lp) == "extracting subhalo 7 dm failed: OSError: boom", "an unfinished line waits"
+with open(lp, "a") as f:
+    f.write("\n")
+assert stream_snapshot.last_problem(lp) == "an unfinished line: error"
+stream_snapshot._SCANNED.clear()
+assert stream_snapshot.last_problem(lp) == "an unfinished line: error", "a fresh process finds it in the tail"
+page2, errors = TMP / "PAGE.md", []
+
+
+def writer():
+    for _ in range(40):
+        try:
+            stream_snapshot.write_page(page2, out_f, [99, 91], lp, "Two writers", 5)
+        except Exception as e:                     # noqa: BLE001
+            errors.append(e)
+
+
+threads = [threading.Thread(target=writer) for _ in range(3)]
+for t_ in threads:
+    t_.start()
+for t_ in threads:
+    t_.join()
+assert not errors and page2.read_text().startswith("# Two writers") and not list(TMP.glob(".PAGE.md.*")), errors
+assert "Rewritten every 5 s" in page2.read_text() and ", build job " in page2.read_text()
+DRIVER2 = '''
+import json, sys, threading, time
+from pathlib import Path
+REPO = Path(sys.argv[1])
+sys.path[:0] = [str(REPO), str(REPO / "tools")]
+import h5py
+from galaxyclip3d.pointclouds.stream import Streamer
+from build_pointclouds import load_snapshot_build
+
+
+def main():
+    out_d, root = Path(sys.argv[2]), Path(sys.argv[3])
+    cfg, table = load_snapshot_build(out_d, 91, str(root))
+    with h5py.File(root / "offsets" / "offsets_091.hdf5", "r") as f:
+        fo = f["FileOffsets/SnapByType"][()]
+    writes, logs = [0], []
+
+    def extra():
+        writes[0] += 1
+        return {}
+
+    st = Streamer(cfg, table, fo, lambda j: time.sleep(0.6) or True, lambda j: None, lambda j: 0.0, 1.0, 1e12, 1, 2,
+                  threading.Event(), logs.append, out_d / "snap_091" / "probe_progress.json", poll_s=30.0,
+                  progress_extra=extra, progress_s=0.1)
+    ok = st.run()
+    print("RESULT " + json.dumps({"ok": ok, "todo": len(st.todo), "writes": writes[0],
+                                   "block_logs": sum(m.startswith("blocks ") for m in logs)}))
+
+
+if __name__ == "__main__":
+    main()
+'''
+(TMP / "progress_driver.py").write_text(DRIVER2)
+gone91 = shard_path(out_f, 91, 0)
+kept91 = gone91.read_bytes()
+gone91.unlink()
+res2 = json.loads(run(TMP / "progress_driver.py", REPO, out_f, TMP / "snap").split("RESULT ", 1)[1])
+gone91.write_bytes(kept91)
+shutil.rmtree(snapshot_dir(out_f, 91) / "staging", ignore_errors=True)
+(snapshot_dir(out_f, 91) / "probe_progress.json").unlink()
+assert res2["ok"] and res2["todo"] > 0 and res2["writes"] >= 5 and res2["block_logs"] <= 2, res2
+st = run(REPO / "tools" / "stream_snapshot.py", "status", "--out", out_f, "--snap", 99, 91, 84)
+assert "2 of 3 snapshots done" in st and "waiting" in st, st
+print("PASS whole galaxies, build: test units merged into val with the earlier split kept (units and galaxies), a "
+      "second merge changes nothing and one after a selection is refused; snapshots 99 and 91 streamed with the "
+      "same galaxies, counts and extents in the index, frozen validation clouds with log_size (no test set) at two "
+      "point counts, feature statistics with log_size, quality checks passed, the status page and table; staged "
+      "blocks are deleted shard by shard and a written shard's blocks are never extracted again; the log is read "
+      "incrementally for its last problem, concurrent page writers never meet, and the progress file is written "
+      f"every 0.1 s ({res2['writes']} times) while the log line stays at its own pace")
+
+try:
+    import torch                                                                  # noqa: F401
+except ImportError:
+    print("SKIP whole-galaxy loader: no torch in this environment")
+else:
+    from galaxyclip3d.dataset import PointCloudDataset
+    vf = PointCloudDataset(out_f, "val", radius=FULL, size_input=True)
+    vn = PointCloudDataset(out_f, "val", radius=FULL)
+    vr = PointCloudDataset(out_f, "val", radius=FULL, size_input=True, standardized=False)
+    assert vf.frozen and len(vf) == len(vn) > 0
+    for i in range(len(vf)):
+        a, b, r = vf[i], vn[i], vr[i]
+        j = vf.rows[i]
+        for m in MODALITIES:
+            assert a[m].shape == (cfg.budget, len(FEATURES[m]) + 1) and b[m].shape == (cfg.budget, len(FEATURES[m]))
+            assert torch.equal(a[m][:, :-1], b[m]), "without size_input: the same frozen clouds minus log_size"
+            if vf.mask[j, MODALITIES.index(m)]:
+                want = np.log10(every_f[f"r99_{m}_kpc"][j])
+                assert np.allclose(r[m][:, -1].numpy(), want, atol=1e-5)
+                assert np.allclose(a[m][:, -1].numpy(), (want - stats_full[m]["log_size"]["mean"])
+                                   / stats_full[m]["log_size"]["std"], atol=1e-4)
+    usable = (every_f["n_stars_full"] >= cfg.min_particles) & (every_f["n_dm_full"] >= cfg.min_particles)
+    tf = PointCloudDataset(out_f, "train", radius=FULL, size_input=True, rotation="none", draw_seed=2,
+                           standardized=False)
+    assert len(tf) + len(vf) == usable.sum() and np.array_equal(tf.mask[:, 2], every_f["n_gas_full"] >= cfg.min_particles)
+    for i in range(len(tf)):
+        it = tf[i]
+        assert (np.linalg.norm(it["stars"][:, :3].numpy(), axis=1) <= 1).mean() >= 0.95
+    assert torch.equal(tf[0]["dm"], PointCloudDataset(out_f, "train", radius=FULL, size_input=True, rotation="none",
+                                                      draw_seed=2, standardized=False)[0]["dm"]), "seeded draws repeat"
+    five = PointCloudDataset(out_f, "train", radius=5.0)
+    assert five[0]["stars"].shape == (cfg.budget, len(FEATURES["stars"])), "a sphere of a whole-galaxy dataset works"
+    for kw, err in ((dict(split="test", radius=FULL), "no test split"), (dict(radius=FULL, dm_aperture="vmax"), "spheres"),
+                    (dict(radius=5.0, size_input=True), "size_input")):
+        try:
+            PointCloudDataset(out_f, **kw)
+            raise AssertionError(f"{kw} must be refused")
+        except ValueError as e:
+            assert err in str(e), (kw, e)
+    try:
+        PointCloudDataset(out, "train", radius=FULL)
+        raise AssertionError("radius full on a dataset of spheres must be refused")
+    except ValueError as e:
+        assert "whole galaxies" in str(e)
+    print("PASS whole-galaxy loader: frozen validation clouds with a standardized log_size (cut off without "
+          "size_input), training draws mostly inside the unit sphere and seeded, train + val = every usable galaxy "
+          "by whole-galaxy counts, a fixed sphere still works; a test split, a dark-matter aperture, size_input at a "
+          "sphere and radius full on a dataset of spheres are refused")
+
+# ---------------------------------------------------------------- raw store (Stage F): the snapshot's own values
+from galaxyclip3d.pointclouds.extract import READ, convert                              # noqa: E402
+from galaxyclip3d.pointclouds.sampling import draw_raw                                  # noqa: E402
+
+for bad, err in ((dict(store="raw"), "whole galaxies"), (dict(store="packed"), "store must be")):
+    try:
+        dataclasses.replace(cfg, **bad)
+        raise AssertionError(f"{bad} must be refused")
+    except ValueError as e:
+        assert err in str(e), (bad, e)
+cfg_r = dataclasses.replace(cfg_f, store="raw", out=str(TMP / "out_raw"))
+assert cfg_r.raw and not cfg_f.raw and Config.from_dict(json.loads(cfg_r.to_json())) == cfg_r
+assert Config.from_dict({k: v for k, v in json.loads(cfg_f.to_json()).items() if k != "store"}) == cfg_f, \
+    "settings files without a store (every dataset so far) are derived stores"
+TYPE_NUM = {"gas": 0, "dm": 1, "stars": 4}
+x0, x1, x2 = (extract(snap, cfg_r, rows99[s]) for s in (0, 1, 2))
+for s, x, f in ((0, x0, f0), (1, x1, f1), (2, x2, f2)):
+    for name, t in TYPE_NUM.items():
+        a, n = truth["starts"][s, t], truth["lens"][s, t]
+        block = {k: v[a:a + n] for k, v in truth["full"][t].items()}
+        rows_kept = np.arange(n)
+        if n > cfg_r.cap:                              # a uniform random cap rows, in snapshot order
+            rows_kept = np.sort(np.random.default_rng([cfg_r.seed, s, t]).choice(n, cfg_r.cap, replace=False))
+        assert list(x[name]) == list(READ[name]), "the snapshot's own fields"
+        assert x["counts"][f"n_{name}_stored"] == min(n, cfg_r.cap) == len(x[name]["Coordinates"])
+        for k, v in x[name].items():
+            want = block[k][rows_kept]
+            assert v.dtype == want.dtype and v.shape == want.shape and v.tobytes() == want.tobytes(), (s, name, k)
+        for k in (f"n_{name}_full", f"rmax_{name}_kpc", f"r99_{name}_kpc", *(f"n_{name}_r{q:g}" for q in cfg.radii)):
+            assert np.isclose(x["counts"][k], f["counts"][k], equal_nan=True), (s, k)
+assert x0["stars"]["Coordinates"].dtype == np.float64 and x0["counts"]["hi_eff_full"] == f0["counts"]["hi_eff_full"]
+assert x1["gas"]["Coordinates"].shape == (0, 3) and x1["gas"]["Coordinates"].dtype == np.float64, "no gas: empty"
+wind = int((x0["stars"]["GFM_StellarFormationTime"] <= 0).sum())
+expect = N_WIND * cfg_r.cap / truth["lens"][0, 4]
+assert abs(wind - expect) < 5 * np.sqrt(expect), (wind, expect)        # every row equally likely, wind cells too
+m_block = truth["full"][0]["Masses"][truth["starts"][0, 0]:][:truth["lens"][0, 0]].astype(np.float64)
+m_kept = x0["gas"]["Masses"].astype(np.float64)
+assert abs(m_kept.mean() - m_block.mean()) < 4 * m_block.std() / np.sqrt(len(m_kept)), "no mass preference"
+
+# shards: raw values back unchanged, physical values computed from them
+path_r = TMP / "shard_raw.h5"
+gal_r = {k: v[[0, 1, 2]] for k, v in table.items()}
+for k in x0["counts"]:
+    gal_r[k] = np.asarray([x["counts"][k] for x in (x0, x1, x2)])
+write_shard(path_r, gal_r, [x0, x1, x2], {"config": cfg_r.to_json(), "units": units_attr(snap.units)})
+shr = Shard(path_r)
+assert shr.raw and not sh.raw and shr.units == snap.units
+for i, x in enumerate((x0, x1, x2)):
+    for typ in ("gas", "dm", "stars"):
+        back = shr.particles(i, typ)
+        assert sorted(back) == sorted(READ[typ])
+        for k, v in x[typ].items():
+            assert back[k].dtype == v.dtype and back[k].tobytes() == v.tobytes(), (i, typ, k)
+        phys = shr.physical(i, typ)
+        keep = x[typ]["GFM_StellarFormationTime"] > 0 if typ == "stars" else np.ones(len(x[typ]["Coordinates"]), bool)
+        want = convert(typ, {k: v[keep] for k, v in x[typ].items()}, rows99[i], snap.units, np.ones(keep.sum()))
+        for k, v in want.items():
+            if k != "wcorr":
+                assert np.array_equal(phys[k], v), (i, typ, k)
+        if gal_r[f"n_{typ}_stored"][i]:
+            assert np.allclose(phys["wcorr"], gal_r[f"n_{typ}_bound"][i] / gal_r[f"n_{typ}_stored"][i])
+        assert np.array_equal(shr.particles(i, typ, ["pos", "wcorr"])["pos"], phys["pos"]), "physical values by name"
+true_st = region_truth(truth, 0, 4, np.inf)
+est = (shr.physical(0, "stars")["mass"] * shr.physical(0, "stars")["wcorr"]).astype(np.float64).sum()
+assert abs(est / (true_st["Masses"].astype(np.float64).sum() * 1e10 / H) - 1) < 0.03, "capped mass unbiased"
+print("PASS raw store, extraction and shards: the whole bound block (wind cells included) with every value "
+      "bit-identical to the snapshot (float64 positions), above the cap a seeded uniform subset of exactly cap rows "
+      "(wind cells and masses at their share), counts and extents as for whole galaxies; shard values come back "
+      "unchanged, with the units, and physical values (wind left out, wcorr = bound / stored) computed from them")
+
+# drawing: only the drawn points converted, positions untouched
+phys0 = {t: shr.physical(0, t) for t in ("stars", "dm", "gas")}
+raw0 = {t: shr.particles(0, t) for t in ("stars", "dm", "gas")}
+c = draw_raw(raw0, rows99[0], snap.units, 150.0, cfg.budget, np.random.default_rng(5))
+for m, typ in (("stars", "stars"), ("dm", "dm"), ("gas", "gas"), ("hi", "gas")):
+    assert c[m].shape == (cfg.budget, len(FEATURES[m])) and c[m].dtype == np.float32
+    own = {tuple(p) for p in phys0[typ]["pos"]}
+    assert all(tuple(p) in own for p in c[m][:, :3]), f"{m}: every point a particle's own position (no shift)"
+    assert np.linalg.norm(c[m][:, :3], axis=1).max() > 5, f"{m}: positions in kpc, not divided"
+    vel = {tuple(p): v for p, v in zip(map(tuple, phys0[typ]["pos"]), phys0[typ]["vel"])}
+    assert all(np.array_equal(vel[tuple(p)], v) for p, v in zip(c[m][:, :3], c[m][:, 3:6])), f"{m}: km/s as stored"
+    sc = {p: k for k, p in enumerate(map(tuple, phys0[typ]["pos"]))}           # position -> its particle
+    for i_pt in range(0, cfg.budget, 37):
+        k = sc[tuple(c[m][i_pt, :3])]
+        for col, s_name in enumerate(FEATURES[m][6:]):
+            assert np.isclose(c[m][i_pt, 6 + col], phys0[typ][s_name][k]), (m, s_name)
+c2 = draw_raw(raw0, rows99[0], snap.units, 150.0, cfg.budget, np.random.default_rng(5), velocities="vmax")
+assert np.array_equal(c2["stars"][:, :3], c["stars"][:, :3]) and np.allclose(c2["stars"][:, 3:6] * 150.0,
+                                                                            c["stars"][:, 3:6], rtol=1e-5)
+r99s = {m: float(f0["counts"][f"r99_{m}_kpc"]) for m in MODALITIES}
+c3 = draw_raw(raw0, rows99[0], snap.units, 150.0, cfg.budget, np.random.default_rng(5), positions="r99",
+              scale_kpc=r99s, size_input=True)
+for m in MODALITIES:
+    assert np.allclose(c3[m][:, :3] * r99s[m], c[m][:, :3], rtol=1e-5) and np.allclose(c3[m][:, -1], np.log10(r99s[m]))
+c4 = draw_raw(raw0, rows99[0], snap.units, 150.0, cfg.budget, np.random.default_rng(5), radius_kpc=10.0)
+assert all(np.linalg.norm(c4[m][:, :3], axis=1).max() <= 10.0 * 1.0001 for m in MODALITIES), "an optional cut"
+c5 = draw_raw(raw0, rows99[0], snap.units, 150.0, cfg.budget, np.random.default_rng(5), position_unit_kpc=100.0,
+              velocity_unit_kms=200.0)
+for m in MODALITIES:          # fixed units: one constant for every modality, nothing else changes
+    assert np.allclose(c5[m][:, :3].astype(np.float64) * 100.0, c[m][:, :3], rtol=1e-6, atol=1e-6), m
+    assert np.allclose(c5[m][:, 3:6].astype(np.float64) * 200.0, c[m][:, 3:6], rtol=1e-6, atol=1e-4), m
+    assert np.array_equal(c5[m][:, 6:], c[m][:, 6:]), "the physical values stay as they are"
+for kw, err in ((dict(positions="unit"), "positions"), (dict(velocities="c"), "velocities"),
+                (dict(size_input=True), "size_input"), (dict(position_unit_kpc=0.0), "position_unit_kpc"),
+                (dict(velocity_unit_kms=-1.0), "velocity_unit_kms")):
+    try:
+        draw_raw(raw0, rows99[0], snap.units, 150.0, cfg.budget, np.random.default_rng(5), **kw)
+        raise AssertionError(f"{kw} must be refused")
+    except ValueError as e:
+        assert err in str(e)
+empty = draw_raw({t: shr.particles(1, t) for t in ("stars", "dm", "gas")}, rows99[1], snap.units, 80.0, cfg.budget,
+                 np.random.default_rng(1))
+assert not empty["gas"].any() and not empty["hi"].any() and empty["stars"].any(), "no gas: all zeros"
+from galaxyclip3d.pointclouds.sampling import weighted_sample                           # noqa: E402
+
+w_few = np.array([0.0, 1.0, 2.0, 0.0, 3.0, 1.0])
+for seed in range(20):
+    s = weighted_sample(np.random.default_rng(seed), w_few, 10, replace=False, fill=True)
+    assert len(s) == 10 and set(s.tolist()) == {1, 2, 4, 5}, "fill: every positive weight at least once, zeros never"
+w_many = np.random.default_rng(3).random(1000) + 0.1
+for seed in range(5):
+    assert np.array_equal(weighted_sample(np.random.default_rng(seed), w_many, 100, False, fill=True),
+                          weighted_sample(np.random.default_rng(seed), w_many, 100, False)), "enough: the same draw"
+    assert np.array_equal(weighted_sample(np.random.default_rng(seed), w_few, 10, False),
+                          np.random.default_rng(seed).choice(6, size=10, p=w_few / w_few.sum())), "no fill: as before"
+cfill = draw_raw(raw0, rows99[0], snap.units, 150.0, cfg.budget, np.random.default_rng(5), fill=True)
+enough = MODALITIES if len(phys0["gas"]["pos"]) >= cfg.budget else ("stars", "dm")   # gas and HI follow gas's draw
+assert all(np.array_equal(cfill[m], c[m]) for m in enough), "fill changes nothing when there are enough particles"
+print("PASS raw store, drawing: every point a stored particle's own position in kpc (no shift inside cells, nothing "
+      "divided), velocities in km/s and the physical values exactly those of its particle, wind cells never drawn; "
+      "v_max, r99 with log_size, fixed units (positions and velocities only, the same for every modality) and a "
+      "sphere are options; bad settings refused; a galaxy without gas draws zeros")
+
+# the streaming build of a raw store, compared bit for bit with the snapshots
+out_r = Path(cfg_r.out)
+cfg_r_path = TMP / "cfg_raw.json"
+cfg_r_path.write_text(cfg_r.to_json())
+run(REPO / "tools" / "merge_splits.py", "--from", out, "--to", out_r)
+for sn, br in ((99, "branches_99.json"), (91, "branches_91.json")):
+    txt = run(REPO / "tools" / "stream_snapshot.py", "run", "--config", cfg_r_path, "--snap", sn,
+              "--source", f"local:{TMP / 'snap'}", "--raw", TMP / "raw_raw", "--branches", TMP / br,
+              "--extract-workers", 2, "--min-free-gb", 0, "--targets")
+    assert f"=== snapshot {sn} finished" in txt and "no problems" in txt and "raw store: no frozen" in txt, txt[-3000:]
+    assert not (snapshot_dir(out_r, sn) / "frozen").exists(), "nothing frozen"
+    sel_f, sel_r = read_table(snapshot_dir(out_f, sn) / "selection.h5"), read_table(snapshot_dir(out_r, sn) / "selection.h5")
+    assert np.array_equal(sel_f["subhalo"], sel_r["subhalo"]) and np.array_equal(sel_f["split"], sel_r["split"])
+    cmp_txt = run(REPO / "tools" / "check_pointclouds.py", "--out", out_r, "--snap", sn, "--compare-raw", TMP / "snap",
+                  "--workers", 2)
+    assert "no problems" in cmp_txt and "compared" in cmp_txt, cmp_txt
+    sh_r = Shard(shard_path(out_r, sn, 0))
+    assert sh_r.raw and sh_r.units.a == (1.0 if sn == 99 else A_91) and sh_r.file["dm"]["Coordinates"].dtype == np.float64
+    sh_r.close()
+    run(REPO / "tools" / "build_targets.py", "--out", out_f, "--snap", sn, "--root", TMP / "snap", "--workers", 1)
+    t_f, t_r = read_table(snapshot_dir(out_f, sn) / "targets.h5"), read_table(snapshot_dir(out_r, sn) / "targets.h5")
+    assert np.array_equal(t_f["subhalo"], t_r["subhalo"]) and np.allclose(t_f["log_m200c"], t_r["log_m200c"])
+    assert np.allclose(t_f["age_mean_gyr"], t_r["age_mean_gyr"], atol=0.3), "ages from different capped subsets"
+    for k in ("log_mgas_sphere", "log_mhi_sphere"):
+        ok = t_f[k] > 1
+        assert np.allclose(t_f[k][ok], t_r[k][ok], atol=0.03), (k, t_f[k], t_r[k])
+assert not (out_r / "feature_stats.json").exists(), "statistics come from the training run"
+every_r = read_table(out_r / "index.h5")
+for col in ("centre", "bulk_velocity", "n_stars_full", "hi_eff_full", "split_v3", *(f"r99_{m}_kpc" for m in MODALITIES)):
+    assert col in every_r, col
+assert np.array_equal(every_r["n_dm_full"], every_f["n_dm_full"]) and np.allclose(every_r["r99_gas_kpc"],
+                                                                                every_f["r99_gas_kpc"], equal_nan=True)
+bad_shard = TMP / "bad_shard.h5"
+shutil.copy(shard_path(out_r, 99, 0), bad_shard)
+with h5py.File(bad_shard, "r+") as f:
+    v = f["stars"]["Masses"][0]
+    f["stars"]["Masses"][0] = np.nextafter(v, np.float32(1))       # one value off by one unit in the last place
+p = subprocess.run([sys.executable, "-s", str(REPO / "tools" / "check_pointclouds.py"), "--out", str(out_r), "--snap",
+                    "99", "--file", str(bad_shard), "--compare-raw", str(TMP / "snap"), "--workers", "1"],
+                   capture_output=True, text=True)
+assert p.returncode == 1 and "Masses differs from the snapshot" in p.stdout, p.stdout[-2000:]
+print("PASS raw store, build: snapshots 99 and 91 streamed with the same galaxies and splits as the whole-galaxy build, "
+      "nothing frozen and no feature statistics, quality checks passed, every stored value equal to the snapshot's bit "
+      "for bit (and one changed bit is found), targets from the raw values; the index carries centres and extents")
+
+# parallel jobs: one builder per snapshot (lock), whole-dataset steps in turn, the status estimate for shared downloads
+import stream_snapshot as ss                                                            # noqa: E402
+held = ss.take_lock(out_r, "091")
+assert held is not None and ss.take_lock(out_r, "091") is None, "a second process cannot take a held snapshot lock"
+skip = run(REPO / "tools" / "stream_snapshot.py", "run", "--config", cfg_r_path, "--snap", 91,
+           "--source", f"local:{TMP / 'snap'}", "--raw", TMP / "raw_skip", "--min-free-gb", 0)
+assert "is being built by job" in skip and "left to it" in skip and f"process {os.getpid()}" in skip, skip
+held.close()
+again = run(REPO / "tools" / "stream_snapshot.py", "run", "--config", cfg_r_path, "--snap", 91,
+            "--source", f"local:{TMP / 'snap'}", "--raw", TMP / "raw_skip", "--min-free-gb", 0)
+assert "already finished" in again, again
+out_p = TMP / "out_par"
+run(REPO / "tools" / "merge_splits.py", "--from", out, "--to", out_p)
+procs = [subprocess.Popen([sys.executable, "-s", str(REPO / "tools" / "stream_snapshot.py"), "run", "--config",
+                           str(cfg_r_path), "--out", str(out_p), "--snap", str(sn), "--source", f"local:{TMP / 'snap'}",
+                           "--raw", str(TMP / f"raw_par{sn}"), "--branches", str(TMP / br), "--extract-workers", "2",
+                           "--min-free-gb", "0", "--targets"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                          text=True, env={**os.environ, "PYTHONPATH": os.environ.get("PYTHONPATH", "")})
+         for sn, br in ((99, "branches_99.json"), (91, "branches_91.json"))]
+texts = [p_.communicate(timeout=600)[0] for p_ in procs]
+for p_, sn, txt in zip(procs, (99, 91), texts):
+    assert p_.returncode == 0 and f"=== snapshot {sn} finished" in txt and "no problems" in txt, txt[-3000:]
+    for s_ in range(len(list((snapshot_dir(out_r, sn) / "shards").glob("shard_*.h5")))):
+        a_, b_ = h5_arrays(shard_path(out_r, sn, s_)), h5_arrays(shard_path(out_p, sn, s_))
+        assert a_.keys() == b_.keys() and all(np.array_equal(a_[k], b_[k], equal_nan=a_[k].dtype.kind == "f")
+                                              for k in a_), (sn, s_)
+every_p = read_table(out_p / "index.h5")
+assert sorted(set(every_p["snapshot"].tolist())) == [91, 99] and len(every_p["subhalo"]) == len(every_r["subhalo"])
+assert sorted(json.loads((out_p / "snapshots.json").read_text())) == ["91", "99"]
+assert (out_p / ".locks" / "dataset.lock").exists() and (out_p / ".locks" / "099.lock").exists()
+ph91 = snapshot_dir(out_p, 91) / "stream_phase.json"
+fake = json.loads(ph91.read_text())
+others = (ss.running_jobs() or set()) - {os.environ.get("SLURM_JOB_ID", "")}
+ph91.write_text(json.dumps({**fake, "phase": "streaming", "job": "1"}))
+assert ss.busy_elsewhere(out_p, 91) == "", "a job that is not running builds nothing"
+if others:
+    ph91.write_text(json.dumps({**fake, "phase": "streaming", "job": sorted(others)[0]}))
+    assert ss.busy_elsewhere(out_p, 91).startswith(f"job {sorted(others)[0]}"), "a running job's snapshot is busy"
+ph91.write_text(json.dumps(fake))
+gb = ss.EST_SUBSET_BYTES
+rows_t = [{"kind": "done", "left_bytes": 0.0, "speed": 0.0, "hours_left": 0.0},
+          {"kind": "api", "left_bytes": 300 * gb, "speed": 40e6, "hours_left": 9.0},
+          {"kind": "api", "left_bytes": 300 * gb, "speed": 40e6, "hours_left": 9.0},
+          {"kind": "api", "left_bytes": 679 * gb, "speed": 0.0, "hours_left": 4.3},
+          {"kind": "after", "left_bytes": 0.0, "speed": 0.0, "hours_left": 0.5}]
+h_t, b_t, v_t = ss.overall_hours(rows_t)
+assert b_t == 1279 * gb and v_t == 80e6 and abs(h_t - (1279 * gb / 80e6 / 3600 + ss.EST_AFTER_HOURS)) < 1e-9
+assert ss.overall_hours([{"kind": "local", "left_bytes": 0.0, "speed": 0.0, "hours_left": 0.7}])[0] == 0.7
+h_idle = ss.overall_hours([{"kind": "api", "left_bytes": 679 * gb, "speed": 0.0, "hours_left": 4.3}])[0]
+assert abs(h_idle - (ss.EST_STREAM_HOURS + ss.EST_AFTER_HOURS)) < 1e-9, "no download running: the usual speed"
+print("PASS parallel jobs: a held snapshot lock makes another run leave the snapshot alone (and say who holds it), "
+      "snapshots 99 and 91 built at the same time into one store equal the sequential build with one index of both, "
+      "a phase file naming another running job counts as busy, and the time left is the bytes still to download over "
+      "the combined speed")
+
+try:
+    import torch                                                                  # noqa: F401
+except ImportError:
+    print("SKIP raw-store loader: no torch in this environment")
+else:
+    from galaxyclip3d import dataset as dataset_mod
+    from galaxyclip3d.dataset import PointCloudDataset, feature_stats
+    tr = PointCloudDataset(out_r, "train")
+    assert tr.raw and not tr.frozen and tr.positions == "kpc" and tr.velocities == "kms" and tr.draw_seed is None
+    st = tr.stats
+    assert set(st["stars"]) == {"age", "log_z"} and set(st["gas"]) == {"log_nh", "log_t", "log_z", "log_b"}
+    assert st["dm"] == {} and st["hi"] == {}
+    dataset_mod._STATS.clear()
+    assert feature_stats(tr, workers=0) == st, "the same settings give the same statistics"
+    va = PointCloudDataset(out_r, "val", stats=st)
+    vb = PointCloudDataset(out_r, "val", stats=st)
+    assert va.draw_seed == cfg_r.seed and len(va) > 0
+    for i in range(len(va)):
+        a, b = va[i], vb[i]
+        assert all(torch.equal(a[m], b[m]) for m in MODALITIES), "every evaluation draws the same clouds"
+    t1, t2 = tr[0], tr[0]
+    assert not torch.equal(t1["stars"], t2["stars"]), "training draws anew every time"
+    raw_va = PointCloudDataset(out_r, "val", standardized=False, rotation="none")
+    for i in range(len(raw_va)):
+        j, it, std_it = raw_va.rows[i], raw_va[i], va[i]
+        shx = Shard(shard_path(out_r, int(every_r["snapshot"][j]), int(every_r["shard"][j])))
+        row = int(every_r["row"][j])
+        for k, (m, typ) in enumerate((("stars", "stars"), ("dm", "dm"), ("gas", "gas"), ("hi", "gas"))):
+            if not raw_va.mask[j, k] or not it[m].any():   # off (too few cells) or nothing to draw from
+                continue
+            own = {tuple(p) for p in shx.physical(row, typ)["pos"]}
+            assert all(tuple(p) in own for p in it[m][:, :3].numpy()), "the loader's points are the particles' own"
+            for col, s_name in enumerate(FEATURES[m][6:]):
+                if s_name in st[m]:
+                    z = (it[m][:, 6 + col].numpy() - st[m][s_name]["mean"]) / st[m][s_name]["std"]
+                    assert np.allclose(std_it[m][:, 6 + col].numpy(), z, atol=1e-4), (m, s_name)
+            assert np.allclose(np.linalg.norm(std_it[m][:, :3].numpy(), axis=1),
+                               np.linalg.norm(it[m][:, :3].numpy(), axis=1), rtol=1e-5), "positions only turned"
+        shx.close()
+    in_units = PointCloudDataset(out_r, "val", standardized=False, rotation="none", position_unit_kpc=100.0,
+                                 velocity_unit_kms=200.0)
+    for i in range(len(in_units)):
+        a_, b_ = in_units[i], raw_va[i]
+        for m in ("stars", "dm", "gas"):
+            assert np.allclose(a_[m][:, :3].numpy() * 100.0, b_[m][:, :3].numpy(), rtol=1e-6, atol=1e-5), m
+            assert np.allclose(a_[m][:, 3:6].numpy() * 200.0, b_[m][:, 3:6].numpy(), rtol=1e-6, atol=1e-3), m
+            assert torch.equal(a_[m][:, 6:], b_[m][:, 6:]), "the physical values do not change"
+    assert PointCloudDataset(out_r, "train", position_unit_kpc=100.0, velocity_unit_kms=200.0).stats == st, \
+        "positions and velocities are not standardized, so units leave the statistics alone"
+    sized = PointCloudDataset(out_r, "val", positions="r99", size_input=True, standardized=False, rotation="none")
+    for m in MODALITIES:
+        j = sized.rows[0]
+        if sized.mask[j, MODALITIES.index(m)]:
+            assert np.allclose(sized[0][m][:, -1].numpy(), np.log10(every_r[f"r99_{m}_kpc"][j]), atol=1e-5)
+    for kw, err in ((dict(split="test"), "no test split"), (dict(split="val", frozen=True), "raw store"),
+                    (dict(size_input=True), "size_input"), (dict(positions="unit"), "positions"),
+                    (dict(radius=5.0, positions="r99"), "r99"), (dict(position_unit_kpc=0.0), "positive")):
+        try:
+            PointCloudDataset(out_r, **kw)
+            raise AssertionError(f"{kw} must be refused")
+        except ValueError as e:
+            assert err in str(e), (kw, e)
+    for kw in (dict(positions="kpc"), dict(position_unit_kpc=100.0), dict(repeat_points=True)):
+        try:
+            PointCloudDataset(out_f, "train", **kw)
+            raise AssertionError(f"{kw} on a derived store must be refused")
+        except ValueError as e:
+            assert "raw stores" in str(e), (kw, e)
+    # repeat_points: more points than particles keeps every particle once and repeats only the surplus
+    mp = PointCloudDataset(out_r, "val").cfg.min_particles
+    try:
+        PointCloudDataset(out_r, "val", budget=mp + 1)
+        raise AssertionError("a budget above min_particles must be refused without repeat_points")
+    except ValueError as e:
+        assert "repeat_points" in str(e), e
+    same = PointCloudDataset(out_r, "val", standardized=False, rotation="none", repeat_points=True)
+    for i in range(len(same)):
+        j = same.rows[i]
+        enough = MODALITIES if int(every_r["n_gas_full"][j]) >= same.budget else ("stars", "dm")
+        assert all(torch.equal(same[i][m], raw_va[i][m]) for m in enough), "the dataset's budget: no change"
+    big = 7 + max(int(every_r[f"n_{t}_full"][j]) for t in ("stars", "dm", "gas") for j in same.rows)
+    rep = PointCloudDataset(out_r, "val", standardized=False, rotation="none", budget=big, repeat_points=True)
+    checked = 0
+    for i in range(len(rep)):
+        j, it = rep.rows[i], rep[i]
+        shx = Shard(shard_path(out_r, int(every_r["snapshot"][j]), int(every_r["shard"][j])))
+        row = int(every_r["row"][j])
+        for k, (m, typ) in enumerate((("stars", "stars"), ("dm", "dm"), ("gas", "gas"))):
+            if not rep.mask[j, k] or not it[m].any():
+                continue
+            own = {tuple(p) for p in shx.physical(row, typ)["pos"]}
+            got = [tuple(p) for p in it[m][:, :3].numpy()]
+            assert len(got) == big and set(got) <= own, f"{m}: {big} points, each a particle's own"
+            assert set(got) == own, f"{m}: every particle of the galaxy is in the cloud"
+            checked += 1
+        shx.close()
+    assert checked > 0
+    print(f"PASS repeat_points: a budget above min_particles refused without it, refused on a derived store, no "
+          f"change at the dataset's budget; with a budget of {big} (above every galaxy's particles) each of {checked} "
+          f"clouds holds every particle of its galaxy and repeats only the surplus")
+    # one short training run on the raw store, then the run reloaded and its validation set embedded
+    from galaxyclip3d import train_clip                                              # noqa: E402
+    from galaxyclip3d.evaluation import embed, load_run, run_dataset                 # noqa: E402
+    run_dir = TMP / "run_raw"
+    train_clip.main(["--set", f'data="{out_r}"', 'radius="full"', 'encoder="pointnet"', "pointnet_widths=[16,32]",
+                     "encoder_dim=32", "embed_dim=16", "batch_size=2", "workers=0", "eval_every=1",
+                     "warmup_epochs=1", "epochs=1", 'amp="none"', f'out_dir="{run_dir}"', 'modalities=["stars","dm","gas"]'])
+    saved = json.loads((run_dir / "feature_stats.json").read_text())
+    assert set(saved) == {"stars", "dm", "gas"} and all(saved[m] == st[m] for m in saved), \
+        "the run standardizes with the statistics of its training galaxies (HI left out: the same draws)"
+    rcfg, rmodel, rck = load_run(run_dir)
+    assert rck["feature_stats"] == saved and rcfg.feature_stats.endswith("feature_stats.json")
+    rds = run_dataset(rcfg, "val")
+    assert rds.stats == saved and rds.draw_seed == cfg_r.seed and len(rds) == len(va)
+    emb = embed({"run": rmodel}, rds, workers=0)
+    assert all(np.isfinite(emb["run"][m]).all() and emb["run"][m].shape[0] == len(rds) for m in ("stars", "dm", "gas"))
+    print("PASS raw-store loader: training statistics computed from seeded draws (the same twice), validation drawn "
+          "like training but seeded (identical in every evaluation) while training draws anew, every point a "
+          "particle's own position in kpc, scalars standardized and positions only turned, r99 with log_size as an "
+          "option; a test split, frozen clouds, size_input with kpc and positions on a derived store are refused; a "
+          "one-epoch run on the raw store saves its statistics, and the reloaded run embeds the seeded validation set "
+          "with them")
 
 if os.environ.get("KEEP_TMP"):                    # KEEP_TMP=1 keeps the synthetic data and datasets to look at
     print("kept", TMP)

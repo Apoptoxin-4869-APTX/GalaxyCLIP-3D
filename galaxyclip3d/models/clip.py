@@ -17,9 +17,20 @@ arbitrary: in training mode one of the 8 sign choices (`FLIPS`) is drawn per clo
 lengths differ (where two are equal, the turn within their plane stays arbitrary). With it, `rotation=shared` and
 `independent` give the encoders the same input. It adds no parameters, so checkpoints keep their layout.
 
+`learned_frame` (learned canonicalization, Kaba et al., ICML 2023) instead lets a small Vector Neurons network pick
+each cloud's frame (`LearnedFrame`): its three output vectors turn and mirror with the cloud, Gram-Schmidt makes them an
+orthonormal frame (`gram_schmidt`, no cross product, so a mirrored cloud gets a mirrored frame), and positions and
+velocities are expressed in it. The encoder then sees the same numbers however the cloud was turned or mirrored, with
+no sign choices to average, and the frame network learns through the contrastive loss with the encoder, so it can use
+velocities where the shape is round. One frame network per modality; it reads positions and velocities and their
+invariant numbers only, not the physical values (and it needs the velocities: see LearnedFrame). Caveat measured on
+the Stage F galaxies (two independent 8,192-point draws of 300 validation galaxies): galaxies are close to symmetric
+under x -> -x, so such first-order frames move far more between draws than the principal axes do (untrained network,
+median 25 / 104 / 11 degrees for stars / dark matter / gas against principal axes 3-8 / 3 / 2-3 degrees).
+
 The `vn_pointnet` encoder (Vector Neurons) is unchanged by rotations and mirrors by construction, so it takes no
-`principal_axes`; it is told per modality whether its input starts with one vector (positions) or two (positions and
-velocities), from `columns`.
+`principal_axes` or `learned_frame`; it is told per modality whether its input starts with one vector (positions) or
+two (positions and velocities), from `columns`.
 """
 from __future__ import annotations
 
@@ -29,7 +40,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from .encoders import PointNetEncoder, invariant_features, make_encoder, mlp
+from .encoders import PointNetEncoder, VNBlock, invariant_features, make_encoder, mlp
 
 
 # the 8 ways to choose the signs of three axes: 4 rotations and their 4 mirror images
@@ -56,17 +67,109 @@ def flip_axes(cloud: torch.Tensor, signs: torch.Tensor) -> torch.Tensor:
     return torch.cat([cloud[..., 0:6] * s, cloud[..., 6:]], dim=-1)
 
 
+def gram_schmidt(u: torch.Tensor) -> torch.Tensor:
+    """(..., 3, 3) orthonormal columns made from the three columns of u in order (modified Gram-Schmidt). With no
+    cross product, turning or mirroring the vectors (u -> Q u, Q orthogonal) turns or mirrors the frame the same way.
+    Zero vectors give zero columns instead of NaN (a masked cloud)."""
+    cols: list[torch.Tensor] = []
+    for i in range(3):
+        w = u[..., i]
+        for e in cols:
+            w = w - (w * e).sum(-1, keepdim=True) * e
+        cols.append(w / torch.sqrt((w * w).sum(-1, keepdim=True) + 1e-12))
+    return torch.stack(cols, dim=-1)
+
+
+class LearnedFrame(nn.Module):
+    """A cloud's frame from a small Vector Neurons network (learned canonicalization, Kaba et al., ICML 2023). The
+    network reads each point's position and velocity as vector channels and their invariant numbers (distance,
+    speed, radial and tangential velocity) as scalars, through VNBlock layers, a
+    softmax-weighted and a plain mean over the points, and a linear map to three vectors, which turn and mirror with
+    the cloud; gram_schmidt makes them the frame. forward() expresses positions (columns 0-2) and velocities (3-5) in
+    it and leaves the other columns alone. `points` > 0 reads only that many points of each cloud: a random subset
+    (shared by the batch) in training mode, evenly spaced ones in eval mode, so evaluation is deterministic and exactly
+    as unchanged by turns as with all points. Computed in float32, outside autocast: the frame decides what the encoder
+    sees, and its numbers are small. Limitation: every output vector is a weighted sum of the points' positions and
+    velocities with weights that ignore orientation, so for a cloud that looks the same after x -> -x (and v -> -v)
+    these sums cancel; the frame then follows the cloud's small asymmetries and the noise of the draw."""
+
+    def __init__(self, vectors: int = 2, widths=(16, 32, 64), scalar_widths=(32, 64, 128), points: int = 1024,
+                 checkpoint: bool = False):
+        super().__init__()
+        self.checkpoint = bool(checkpoint)      # recompute each layer in the backward pass instead of storing it
+        if vectors != 2:
+            raise ValueError(f"the learned frame needs positions and velocities (vectors=2), got {vectors}: with "
+                             f"positions alone every output vector is a weighted mean position, so the three come "
+                             f"out nearly parallel and the frame is ill-defined")
+        if not widths or len(widths) != len(scalar_widths) or min(widths) < 1 or min(scalar_widths) < 1:
+            raise ValueError(f"the frame network needs widths and scalar_widths of the same positive length, got "
+                             f"{list(widths)}, {list(scalar_widths)}")
+        if points < 0 or 0 < points < 3:
+            raise ValueError(f"points must be 0 (all) or at least 3, got {points}")
+        self.vectors, self.points = vectors, int(points)
+        cv, cs = vectors, 4
+        self.blocks = nn.ModuleList()
+        for wv, ws in zip(widths, scalar_widths):
+            self.blocks.append(VNBlock(cv, cs, wv, ws))
+            cv, cs = wv, ws
+        self.pool_direction = nn.Linear(cv, cv, bias=False)
+        self.out = nn.Linear(2 * cv, 3, bias=False)
+
+    def subset(self, cloud: torch.Tensor) -> torch.Tensor:
+        n = cloud.shape[-2]
+        if not self.points or self.points >= n:
+            return cloud
+        if self.training:
+            idx = torch.randperm(n, device=cloud.device)[:self.points]
+        else:
+            idx = torch.linspace(0, n - 1, self.points, device=cloud.device).round().long()
+        return cloud[..., idx, :]
+
+    def frame(self, cloud: torch.Tensor) -> torch.Tensor:
+        """(B, 3, 3) each cloud's frame, orthonormal columns (x, y, z), from clouds (B, N, F)."""
+        with torch.autocast(device_type=cloud.device.type, enabled=False):
+            x = self.subset(cloud).float()
+            b, n, _ = x.shape
+            k = 3 * self.vectors
+            v = x[..., :k].reshape(b, n, self.vectors, 3).transpose(-1, -2)            # (B, N, 3, vectors)
+            s = invariant_features(x, self.vectors == 2)
+            for block in self.blocks:
+                if self.checkpoint and torch.is_grad_enabled():
+                    v, s = torch.utils.checkpoint.checkpoint(block, v, s, use_reentrant=False)
+                else:
+                    v, s = block(v, s)
+            weight = torch.softmax((v * self.pool_direction(v)).sum(dim=-2), dim=1)    # (B, N, C)
+            z = torch.cat([torch.einsum("bnc,bnic->bic", weight, v), v.mean(dim=1)], dim=-1)   # (B, 3, 2C)
+            return gram_schmidt(self.out(z))
+
+    def forward(self, cloud: torch.Tensor) -> torch.Tensor:
+        r = self.frame(cloud)
+        with torch.autocast(device_type=cloud.device.type, enabled=False):
+            turned = torch.cat([cloud[..., 0:3].float() @ r, cloud[..., 3:6].float() @ r], dim=-1)
+        return torch.cat([turned.to(cloud.dtype), cloud[..., 6:]], dim=-1)
+
+
 class MultiModalCLIP(nn.Module):
     def __init__(self, feature_dims: dict[str, int], encoder: str = "patch", embed_dim: int = 512,
                  encoder_dim: int = 512, temperature: float = 0.07, learn_temperature: bool = False,
                  columns: dict[str, list[int]] | None = None, shared_encoder: bool = False,
-                 point_invariants: bool = False, principal_axes: bool = False, **encoder_kw):
+                 point_invariants: bool = False, principal_axes: bool = False, learned_frame: bool = False,
+                 lf_widths=(16, 32, 64), lf_scalar_widths=(32, 64, 128), lf_points: int = 1024,
+                 lf_checkpoint: bool = False, **encoder_kw):
         super().__init__()
-        if encoder == "vn_pointnet" and principal_axes:
-            raise ValueError("principal_axes does nothing for vn_pointnet, which is rotation-proof by construction")
+        if encoder == "vn_pointnet" and (principal_axes or learned_frame):
+            raise ValueError("principal_axes and learned_frame do nothing for vn_pointnet, which is rotation-proof by "
+                             "construction")
+        if principal_axes and learned_frame:
+            raise ValueError("principal_axes and learned_frame are two ways to pick a frame: choose one")
         self.modalities = list(feature_dims)
         self.principal_axes = bool(principal_axes)
         self.columns = {m: list(columns[m]) for m in feature_dims} if columns is not None else None
+        # the frame network reads velocities only where the encoder sees them
+        self.frames = (nn.ModuleDict({m: LearnedFrame(1 + (self.columns is None or {3, 4, 5} <= set(self.columns[m])),
+                                                      tuple(lf_widths), tuple(lf_scalar_widths), lf_points,
+                                                      checkpoint=lf_checkpoint)
+                                      for m in feature_dims}) if learned_frame else None)
         # {modality: whether its invariants include the velocity ones}; None = option off (the model is unchanged)
         self.invariants = ({m: self.columns is None or {3, 4, 5} <= set(self.columns[m]) for m in feature_dims}
                            if point_invariants else None)
@@ -98,6 +201,8 @@ class MultiModalCLIP(nn.Module):
         return 1.0 / self.logit_scale.clamp(max=math.log(100.0)).exp()
 
     def embed(self, modality: str, cloud: torch.Tensor) -> torch.Tensor:
+        if self.frames is not None:
+            return self.embed_as_given(modality, self.frames[modality](cloud))
         if not self.principal_axes:
             return self.embed_as_given(modality, cloud)
         cloud = principal_frame(cloud)

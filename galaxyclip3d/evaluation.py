@@ -11,6 +11,7 @@ point from the training log).
 """
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import numpy as np
@@ -30,6 +31,8 @@ def load_run(run_dir: str | Path, data: str | Path | None = None, overrides=(), 
     run_dir = Path(run_dir)
     sets = ([f"data={data}"] if data is not None else []) + list(overrides)
     cfg = TrainConfig.from_file(str(run_dir / "config.json"), sets)
+    if not cfg.feature_stats and (run_dir / "feature_stats.json").exists():
+        cfg.feature_stats = str(run_dir / "feature_stats.json")     # standardize as the run did (run_dataset)
     model = build_model(cfg)
     ck = load_checkpoint(run_dir / checkpoint)
     model.load_state_dict(ck["model_state_dict"], strict=True)
@@ -43,16 +46,21 @@ def untrained_model(cfg: TrainConfig) -> torch.nn.Module:
 
 
 def run_dataset(cfg: TrainConfig, split: str, rotation: str | None = None, draw_seed: int | None = None,
-                standardized: bool = True, modalities=None) -> PointCloudDataset:
+                standardized: bool = True, modalities=None, stats: dict | None = None) -> PointCloudDataset:
     """The run's data settings (as train_clip.build_datasets) on any split; val and test use their frozen clouds (with
-    dm_aperture="vmax", draws seeded by the dataset seed). `modalities` draws fewer modalities than the run has (e.g.
-    a four-modality run scored without HI); the model then embeds only those."""
+    dm_aperture="vmax", and on raw stores, draws seeded by the dataset seed). `modalities` draws fewer modalities than
+    the run has (e.g. a four-modality run scored without HI); the model then embeds only those. Standardized with
+    `stats`, else the run's own statistics (cfg.feature_stats, set by load_run), else the dataset's."""
+    if stats is None and cfg.feature_stats and standardized:
+        stats = json.loads(Path(cfg.feature_stats).read_text())
     return PointCloudDataset(cfg.data, split, radius=cfg.radius, snapshots=cfg.snapshots,
                              gas_required=cfg.gas_required, rotation=rotation or cfg.rotation, mirror=cfg.mirror,
                              standardized=standardized, budget=cfg.points or None, common_radii=cfg.common_radii,
                              draw_seed=draw_seed, dm_aperture=cfg.dm_aperture, rvmax_subset=cfg.rvmax_subset,
                              min_particles=cfg.min_particles or None,
-                             modalities=cfg.modalities if modalities is None else modalities)
+                             modalities=cfg.modalities if modalities is None else modalities, size_input=cfg.size_input,
+                             positions=cfg.positions, velocities=cfg.velocities, stats=stats,
+                             position_unit_kpc=cfg.position_unit_kpc, velocity_unit_kms=cfg.velocity_unit_kms)
 
 
 def spread(n: int, limit: int) -> list[int]:
