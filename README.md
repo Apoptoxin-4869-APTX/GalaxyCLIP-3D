@@ -166,6 +166,7 @@ selected, step by step with counts: **`SELECTION.md`**.
 | extract particles into shards | `slurm/build_pointclouds.submit` → `tools/build_pointclouds.py` (`extract.py`, `store.py`) |
 | indexes, feature statistics, frozen val/test clouds | `tools/finalize_pointclouds.py` |
 | quality checks and example clouds | `tools/check_pointclouds.py` |
+| one validation set from val + test (Stage F, before the first snapshot) | `tools/merge_splits.py` |
 | draw clouds, PyTorch loader | `galaxyclip3d/pointclouds/sampling.py`, `galaxyclip3d/dataset.py` |
 
 Where every file lives: `galaxyclip3d/pointclouds/layout.py`. The build needs only numpy and h5py (`pylibs/`, see
@@ -266,7 +267,11 @@ for every choice before that.
 | the no-network baselines on the test set | `tools/clip_baselines.py --split test` |
 | thesis figures (PDF + PNG) and tables (LaTeX + Markdown) from the saved results, with bootstrap intervals over test galaxies | `tools/clip_report.py` → `outputs/clip/report/` |
 | pictures of a run's latent space on the validation galaxies (t-SNE maps by modality, property and redshift; cross-modal similarity) | `tools/latent_space.py` → `<run>/latent/` |
-| how well a property (default the mean stellar age) can be read off frozen embeddings: linear, nearest-neighbour and MLP probes trained on the training galaxies, scored on validation, next to hand-made statistics, an untrained network and the stellar mass | `tools/age_probe.py` |
+| how well a property (default the mean stellar age) can be read off frozen embeddings: linear, nearest-neighbour and MLP probes trained on the training galaxies, scored on validation, next to hand-made statistics, an untrained network and the stellar mass; saves every prediction, so `--redraw --out OUT` redraws the figures (scatter in two rows of three; R²; share of galaxies within ±`--tolerance`, default 0.5 Gyr, against guessing the mean) without refitting | `tools/age_probe.py` |
+| what going from 4,096 to 8,192 points per cloud changed for each architecture (e19/e27, e21/e28, e22/e29, e25/e30, e26/e31): best and last-100 R@1, R@1 per modality pair, GPU memory and epoch time from the histories, learning curves; with `--evaluate` (GPU) each best.pt is scored again in its own rotation mode and with independent rotations, with paired bootstrap intervals for each difference | `tools/compare_points.py` |
+| Stage E slide figures: the leaderboard of independent-rotation runs (best and last-100 R@1, Phase D reference), the two levers (v3 vs complete × principal axes) and the orientation shortcut (shared vs independent scoring, from compare_points.py's evaluation); runs still training are marked | `tools/stage_e_figures.py` |
+| pictures of the point clouds the encoders get (snapshot 99's frozen validation clouds through run_dataset): four example galaxies face-on (stars by age, dark matter by speed, gas by density), a disc face-on and edge-on by line-of-sight velocity, and the same disc with its frozen independent rotations; a property atlas of the disc (every input column, one panel each: clouds_properties), its velocity field (mean motion per grid cell as arrows over the velocity dispersion: clouds_velocity_field) and the atlas with those arrows in place of the velocity components (clouds_properties_arrows); `--3d` draws all four as 3-d views (clouds3d_*) | `tools/galaxy_clouds.py` |
+| histograms of every input the encoders get on a raw store (Stage F), from the same drawn particles: the stored value, the physical value after conversion, and the value the encoder sees; one PNG per modality, a PDF and the percentiles behind every panel | `tools/feature_histograms.py` |
 | probes and retrieval of several cached feature sets on the galaxies they share (e.g. a run with another dark-matter sphere against the final setup) | `tools/compare_probes.py` |
 
 ```bash
@@ -435,6 +440,129 @@ for run in "e25_complete_pointnet2_shared pointnet2 12" "e26_complete_pointnext_
         --cpus-per-task=32 --mem=280G --time=$3:00:00 slurm/train_clip.submit configs/clip_stage_e_$2.json \
         --set run_name=$1 out_dir=outputs/clip/stage_e/$1 rotation=shared zclip_warmup=20 'val_snapshots=[99]'
 done
+```
+
+e27 to e31 repeat e19, e21, e22, e25 and e26 with 8,192 points per cloud (the selection threshold, so every galaxy
+has enough particles); e28's patches grow from 32 to 64 points so that its 128 patches still cover every point. The
+8,192-point frozen validation and test clouds come first, for each snapshot:
+
+```bash
+for s in 99 91 84 78 67 50; do
+    PYTHONPATH=pylibs python3 -s tools/finalize_pointclouds.py --out /cluster/projects/ska/illustris/tng50-1.pointclouds/complete \
+        --snap $s --radius 5 --budget 8192 --frozen-only
+done
+```
+
+They need an H100 or H200 (the Vector Neurons run about 125 GiB, so an H200), 48 CPUs and 300 GB:
+
+```bash
+C=/cluster/projects/ska/illustris/tng50-1.pointclouds/complete
+sub() {  # run name, config, placement, extra environment, overrides
+    local name=$1 cfg=$2 place=$3 envx=$4; shift 4
+    env SOURCE_DATA=$C WORKERS=44 $envx env -u SLURM_JOB_ID sbatch --job-name=$name $place --cpus-per-task=48 \
+        --mem=300G --time=24:00:00 slurm/train_clip.submit $cfg --set run_name=$name \
+        out_dir=outputs/clip/stage_e/$name zclip_warmup=20 'val_snapshots=[99]' points=8192 "$@"
+}
+ANY="--exclude=fresko,irvine,sacramento --gres=gpu:1"
+H200="--nodelist=trinity --exclude=fresko,irvine --gres=gpu:h200sxm:1"
+EXP="PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True"
+sub e27_complete_shared_p8192 configs/clip_stage_e.json "$ANY" "" rotation=shared pointnet_checkpoint=true
+sub e28_complete_patch_shared_p8192 configs/clip_stage_e.json "$ANY" "$EXP" rotation=shared encoder=patch width=192 \
+    depth=4 heads=3 patches=128 patch_size=64 patch_centres=radial lr=5e-4
+sub e29_complete_vn_p8192 configs/clip_stage_e_vn.json "$H200" "$EXP" rotation=independent
+sub e30_complete_pointnet2_shared_p8192 configs/clip_stage_e_pointnet2.json "$ANY" "" rotation=shared
+sub e31_complete_pointnext_shared_p8192 configs/clip_stage_e_pointnext.json "$ANY" "" rotation=shared
+```
+
+e32 is e18 with principal axes (`configs/clip_stage_e_principal.json`, the setting of e14 to e16): the same
+PointNet, data and independent rotations, so the difference to e18 measures the principal axes on 5.8 times more
+training galaxies. With `pointnet_checkpoint=true` it fits any of the GPUs (checked on CPU: principal axes with and
+without the option give the same loss and gradients). It was submitted with 24 h and lowered to 7 h right away, so
+that it could start in a free A100 held for a later reservation; at the limit it saves `latest.pt`, requeues itself
+and resumes there:
+
+```bash
+SOURCE_DATA=/cluster/projects/ska/illustris/tng50-1.pointclouds/complete WORKERS=44 \
+    env -u SLURM_JOB_ID sbatch --job-name=e32_complete_principal --exclude=fresko,irvine --gres=gpu:1 \
+    --cpus-per-task=48 --mem=300G --time=24:00:00 slurm/train_clip.submit configs/clip_stage_e_principal.json \
+    --set run_name=e32_complete_principal out_dir=outputs/clip/stage_e/e32_complete_principal \
+    rotation=independent zclip_warmup=20 'val_snapshots=[99]' pointnet_checkpoint=true
+```
+
+e33 gives PointNeXt the same principal axes, with independent rotations on the complete dataset. On v3 PointNeXt
+overfitted (e05, e10), but on the complete dataset it no longer does (e26, shared rotations), and principal axes need
+no change to the encoder. It needs 41.8 GiB of GPU memory, so it runs on trinity or sanjose:
+
+```bash
+SOURCE_DATA=/cluster/projects/ska/illustris/tng50-1.pointclouds/complete WORKERS=44 \
+    env -u SLURM_JOB_ID sbatch --job-name=e33_complete_pointnext_principal --exclude=fresko,irvine,sacramento \
+    --gres=gpu:1 --cpus-per-task=48 --mem=300G --time=18:00:00 slurm/train_clip.submit configs/clip_stage_e_pointnext.json \
+    --set run_name=e33_complete_pointnext_principal out_dir=outputs/clip/stage_e/e33_complete_pointnext_principal \
+    principal_axes=true rotation=independent zclip_warmup=20 'val_snapshots=[99]'
+```
+
+### Stage F: a raw store of whole galaxies
+
+Stage F rebuilds `complete` as a raw store: for every galaxy, the whole bound block of each particle type with the
+snapshot's own values, bit for bit (above 262,144 per type a uniform random subset). Everything else happens when clouds
+are drawn, the same way for training and validation: units, centring, derived values, sampling. Positions stay the
+particles' own, from the galaxy's centre, and velocities relative to the galaxy, both in fixed units (100 kpc, 200 km/s:
+one constant for every modality and galaxy). Validation clouds are drawn on the fly with a
+fixed seed per galaxy, so nothing is frozen. Each run computes its standardization statistics from its own training
+galaxies and saves them with its checkpoints. Validation and test are merged into one validation set (`DATASET.md`,
+"Raw store of whole galaxies"). Progress is in `outputs/full_rebuild/STATUS.md`:
+
+```bash
+env -u SLURM_JOB_ID sbatch slurm/full_rebuild.submit      # 99 from the local copy, then 91 84 78 67 50 from the TNG server
+```
+
+`configs/clip_stage_f.json` is e32's principal-axes PointNet on whole galaxies (`radius="full"`, `positions="kpc"`,
+`velocities="kms"`, `position_unit_kpc=100`, `velocity_unit_kms=200`), and `configs/clip_stage_f_f01.json` is e27's
+shared-rotation PointNet with 8,192 points on whole galaxies, validated on all six snapshots. `positions="r99"` with
+`size_input=true` scales each cloud by its own extent and adds its size as a last input column instead, and
+`velocities="vmax"` divides velocities by v_max.
+
+The Stage F runs share f02's settings unless the table says otherwise: whole galaxies of at least 8,192 particles,
+8,192 points per cloud, independent rotations, batch 256, 600 epochs, learning rate 1e-3, validated on all six
+snapshots at once (4,561 galaxies). Each has its config in `configs/clip_stage_f_fNN.json`.
+
+| run | encoder and change |
+|---|---|
+| f01 | PointNet, shared rotations (e27 on whole galaxies) |
+| f02 | PointNet + principal axes |
+| f03 | PointNet++ |
+| f04 | Vector Neurons PointNet (widths 64 to 512, `vn_checkpoint`) |
+| f05 | patch transformer (width 192, depth 4, 3 heads, radial patch centres, patches of 64 points, learning rate 5e-4) |
+| f06 | PointNet++ + principal axes |
+| f07, f08 | f02 and f03 for 1,200 epochs |
+| f09 | f03 for 300 epochs |
+| f10 | PointNeXt |
+| f11 | f03 with 16,384 points (`repeat_points`) |
+| f12 | f05 with 16,384 points and patches of 128 points (`repeat_points`) |
+| f13 | PointNet + learned frame |
+
+`repeat_points=true` lets `points` exceed `min_particles` on a raw store: a galaxy with fewer particles of a type than
+`points` uses each of them once and draws only the rest again by weight, so f11 and f12 keep the galaxies with 8,192 to
+16,384 particles. A galaxy with enough particles is drawn exactly as without the option.
+
+`learned_frame=true` (f13) is first-order learned canonicalization (Kaba et al. 2023). A small Vector Neurons network
+in front of each modality's encoder turns the cloud's positions and velocities into two vectors, Gram–Schmidt makes them
+a frame, and the cloud is turned into that frame before the encoder, so the embedding does not change when the galaxy
+is rotated or mirrored. The network is trained with the rest of the model, by the same optimizer. `lf_widths` and
+`lf_scalar_widths` set its size, `lf_points` how many of the cloud's points it looks at (0: all of them), and
+`lf_checkpoint=true` recomputes its layers in the backward pass to save memory. It needs the velocities (positions
+alone give ill-conditioned frames) and takes the place of `principal_axes`; `vn_pointnet` needs neither. Galaxies are
+close to symmetric under x → −x, so such frames move far more between two draws of the same galaxy than the principal
+axes do (untrained network: median 25 / 104 / 11 degrees for stars / dark matter / gas, against 3–8 / 3 / 2–3).
+
+Every Stage F job needs `SOURCE_DATA` set to the raw store; without it `slurm/train_clip.submit` stages v3 and the run
+stops with an error. With `RUN_ONCE=<name>` and `--job-name=<name>`, one run can be submitted to several GPU types: a
+job ends at once if another job of that name is already running.
+
+```bash
+export SOURCE_DATA=/cluster/projects/ska/illustris/tng50-1.pointclouds/complete
+WORKERS=44 env -u SLURM_JOB_ID sbatch --job-name=f02 --cpus-per-task=48 --mem=250G --nodelist=sanjose \
+    slurm/train_clip.submit configs/clip_stage_f_f02.json
 ```
 
 ## Code shared with GalaxyCLIP-2D
