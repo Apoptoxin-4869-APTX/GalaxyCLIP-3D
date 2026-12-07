@@ -1,4 +1,4 @@
-"""Train the multi-modal contrastive model on the point-cloud dataset (one GPU).
+"""Train the multi-modal contrastive model on the point-cloud dataset (one GPU, or several of one node with `gpus`).
 
     PYTHONPATH=pylibs:. python -s -m galaxyclip3d.train_clip --config configs/clip_pointnet.json [--set key=value ...]
 
@@ -38,6 +38,22 @@ on resume and by evaluation (feature_stats names such a file to reuse it).
 `snapshots` picks the snapshots to train on (default: all in the dataset) and `val_snapshots` the ones to validate on
 (default: the same). On tng50-1.pointclouds/complete (six snapshots), val_snapshots=[99] keeps validation on the
 galaxies of the v3 runs, so their recall stays comparable.
+
+`gpus` > 1 trains data-parallel on that many GPUs of one node: one process per GPU, started here (run_distributed),
+which also passes SLURM's SIGUSR1 on to them. `batch_size` stays the whole batch: each GPU draws batch_size / gpus
+galaxies (a DistributedSampler shares out every epoch), the embeddings of all GPUs are gathered with their gradients,
+and every GPU computes the loss over the whole batch, so each galaxy is contrasted with all batch_size and the
+parameters get exactly the gradient one GPU would compute for the whole batch (up to floating point). `workers` is per
+GPU. Validation, checkpoints, history and W&B are the first GPU's.
+
+`queue_size` > 0 adds GalaxyCLIP-2D's memory queue (MoCo / XBM style, no momentum encoder; queue.GalaxyQueue): the
+embeddings of the last K training galaxies, detached, join every pair's InfoNCE as extra negatives, so each galaxy is
+contrasted with batch_size + K candidates while its positive stays its in-batch partner (training loss only). K is 0
+before `queue_start_epoch` (as logged), then `queue_size`, plus `queue_ramp_step` every `queue_ramp_every` epochs, at
+most `queue_max` (queue_rows). A galaxy's own earlier embedding is never its negative, and with `queue_mask_twins`
+neither are those of its other snapshots. The queue is not checkpointed: after a resume it refills within K /
+batch_size steps. In 2D, switching it on at full size collapsed retrieval (K >= 512 at once); growing it survived.
+One GPU only for now.
 """
 from __future__ import annotations
 
@@ -53,12 +69,14 @@ from pathlib import Path
 
 import numpy as np
 import torch
+import torch.distributed as dist
 
 from .dataset import DM_APERTURES, MassBalancedSampler, PointCloudDataset
 from .models import MultiModalCLIP
 from .multimodal import MODALITIES, masked_all_pairs_loss, masked_recall, pairs, shuffle_partners
 from .pointclouds.config import FULL
 from .pointclouds.sampling import INPUTS, cloud_features, input_columns
+from .queue import GalaxyQueue
 from .training import ModelEMA, ZClipState
 from .utils import install_requeue_handler, load_checkpoint, save_checkpoint, should_stop, stable_wandb_id
 
@@ -133,7 +151,8 @@ class TrainConfig:
     learn_temperature: bool = False
     loss_pairs: str = "all"                   # all | stars_anchor (train only the 3 stars-X pairs; val keeps all 12)
     # optimisation
-    batch_size: int = 256
+    batch_size: int = 256                     # the whole (contrastive) batch, shared out over the GPUs
+    gpus: int = 1                             # > 1: data-parallel on that many GPUs of one node (see the docstring)
     epochs: int = 500
     lr: float = 5e-4
     min_lr_ratio: float = 0.0
@@ -149,11 +168,19 @@ class TrainConfig:
     workers: int = 16
     seed: int = 4869
     control: str = "none"                     # none | shuffle_pairs (leak test: must stay at chance)
+    # memory queue of extra negatives (see the docstring; queue_rows gives the size per epoch)
+    queue_size: int = 0                       # galaxies queued in the first queue epoch (0 = no queue)
+    queue_start_epoch: int = 1                # first epoch with the queue, as logged (1 = the first epoch)
+    queue_ramp_step: int = 0                  # galaxies added every queue_ramp_every epochs after that
+    queue_ramp_every: int = 1
+    queue_max: int = 0                        # most galaxies queued (0 = no cap)
+    queue_mask_twins: bool = False            # also keep a galaxy's other snapshots out of its queued negatives
     # evaluation and logging
     eval_every: int = 5
     ks: list = field(default_factory=lambda: [1, 5, 10])
     mass_bin_dex: float = 0.5                 # bin width for mass-matched retrieval (0 = off)
     max_steps_per_epoch: int = 0              # > 0 only for smoke tests
+    max_val_galaxies: int = 0                 # > 0 only for smoke tests: validate on the first N galaxies
     wandb: bool = False
     wandb_project: str = "galaxyclip3d"
 
@@ -232,6 +259,20 @@ class TrainConfig:
             raise SystemExit("lf_checkpoint is for learned_frame")
         if self.val_snapshots is not None and not self.val_snapshots:
             raise SystemExit("val_snapshots must name at least one snapshot (or be null for the training ones)")
+        if self.gpus < 1 or self.batch_size % self.gpus:
+            raise SystemExit(f"gpus must be at least 1 and divide batch_size (the whole batch), got gpus {self.gpus}, "
+                             f"batch_size {self.batch_size}")
+        if self.gpus > 1 and (self.sampler != "uniform" or self.control != "none"):
+            raise SystemExit("gpus > 1 needs sampler=uniform and control=none")
+        if self.max_val_galaxies < 0:
+            raise SystemExit(f"max_val_galaxies must be 0 (all) or positive, got {self.max_val_galaxies}")
+        if min(self.queue_size, self.queue_ramp_step, self.queue_max) < 0 or self.queue_start_epoch < 1 \
+                or self.queue_ramp_every < 1:
+            raise SystemExit(f"queue_size, queue_ramp_step and queue_max must be >= 0, queue_start_epoch and "
+                             f"queue_ramp_every >= 1, got {self.queue_size}, {self.queue_ramp_step}, {self.queue_max}, "
+                             f"{self.queue_start_epoch}, {self.queue_ramp_every}")
+        if self.queue_size and (self.gpus > 1 or self.control != "none"):
+            raise SystemExit("the memory queue is for one GPU with control=none (not implemented with gpus > 1)")
 
     @classmethod
     def from_file(cls, path: str | None, overrides: list[str]) -> "TrainConfig":
@@ -316,6 +357,24 @@ def lr_factor(step: int, warmup: int, total: int, floor: float) -> float:
     return floor + (1 - floor) * 0.5 * (1 + math.cos(math.pi * min(t, 1.0)))
 
 
+def queue_rows(cfg: TrainConfig, epoch: int) -> int:
+    """Galaxies the memory queue holds during `epoch` (as logged: 1 = the first epoch): none before queue_start_epoch,
+    then queue_size, plus queue_ramp_step every queue_ramp_every epochs, at most queue_max (when > 0)."""
+    if cfg.queue_size <= 0 or epoch < cfg.queue_start_epoch:
+        return 0
+    k = cfg.queue_size + (epoch - cfg.queue_start_epoch) // cfg.queue_ramp_every * cfg.queue_ramp_step
+    return min(k, cfg.queue_max) if cfg.queue_max > 0 else k
+
+
+def galaxy_ids(batch: dict, device) -> tuple[torch.Tensor, torch.Tensor]:
+    """(galaxy ids, lineages) of a batch for the memory queue: (snapshot, subhalo) packed into one integer, and the
+    z=0 descendant that a galaxy's snapshots share (-1 = unknown)."""
+    if not all(k in batch for k in ("snapshot", "subhalo", "z0_subhalo")):
+        raise SystemExit("the memory queue needs snapshot, subhalo and z0_subhalo in every batch")
+    ids = batch["snapshot"].long() * 2**32 + batch["subhalo"].long()
+    return ids.to(device, non_blocking=True), batch["z0_subhalo"].long().to(device, non_blocking=True)
+
+
 def to_device(batch: dict, device, modalities=MODALITIES) -> tuple[dict[str, torch.Tensor], torch.Tensor]:
     """The clouds of `modalities` and their mask columns, in that order (as multimodal.py expects them)."""
     clouds = {m: batch[m].to(device, non_blocking=True) for m in modalities}
@@ -349,18 +408,118 @@ def evaluate(model, loader, device, cfg: TrainConfig, amp_dtype) -> dict[str, fl
     return res
 
 
-def main(argv=None) -> None:
-    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    ap.add_argument("--config")
-    ap.add_argument("--set", nargs="*", action="extend", default=[], metavar="KEY=VALUE")
-    args = ap.parse_args(argv)
-    cfg = TrainConfig.from_file(args.config, args.set)
+class _GatherWithGrad(torch.autograd.Function):
+    """All-gather equal-sized shards along dim 0, in rank order, keeping the gradient path. Every rank computes the
+    same loss over the whole batch, so the backward sums the ranks' gradients for the whole batch (all_reduce) and
+    hands each rank the rows of its own shard; with DDP's averaging of the parameter gradients this is exactly the
+    gradient of one whole-batch loss, for the encoders and for the temperature alike."""
+
+    @staticmethod
+    def forward(ctx, x, group):
+        world, rank = dist.get_world_size(group), dist.get_rank(group)
+        parts = [torch.empty_like(x) for _ in range(world)]
+        dist.all_gather(parts, x.contiguous(), group=group)
+        ctx.group, ctx.rows = group, (rank * x.shape[0], (rank + 1) * x.shape[0])
+        return torch.cat(parts)
+
+    @staticmethod
+    def backward(ctx, grad):
+        grad = grad.contiguous().clone()
+        dist.all_reduce(grad, group=ctx.group)
+        return grad[ctx.rows[0]:ctx.rows[1]], None
+
+
+def _gather_batch(emb: dict[str, torch.Tensor], mask: torch.Tensor, group) -> tuple[dict[str, torch.Tensor],
+                                                                                     torch.Tensor]:
+    """The whole batch from every GPU's share: the embeddings with their gradient path, the modality mask without."""
+    parts = [torch.empty_like(mask, dtype=torch.uint8) for _ in range(dist.get_world_size(group))]
+    dist.all_gather(parts, mask.to(torch.uint8).contiguous(), group=group)
+    return {m: _GatherWithGrad.apply(e, group) for m, e in emb.items()}, torch.cat(parts).bool()
+
+
+class _WithTemperature(torch.nn.Module):
+    """The model's embeddings and its temperature from one forward call, so that DDP sees every parameter the loss
+    uses. The temperature is computed outside autocast, as in the one-GPU loop."""
+
+    def __init__(self, model: torch.nn.Module):
+        super().__init__()
+        self.model = model
+
+    def forward(self, clouds):
+        emb = self.model(clouds)
+        with torch.autocast(self.model.logit_scale.device.type, enabled=False):
+            return emb, self.model.temperature()
+
+
+def _distributed_entry(rank: int, cfg_dict: dict, port: int) -> None:
+    os.environ.update(RANK=str(rank), LOCAL_RANK=str(rank), WORLD_SIZE=str(cfg_dict["gpus"]))  # utils' rank checks
+    train(TrainConfig(**cfg_dict), rank, cfg_dict["gpus"], port)
+
+
+def run_distributed(cfg: TrainConfig) -> None:
+    """Start one training process per GPU and pass SLURM's stop signal (SIGUSR1) on to them; exit with code 3 when
+    they stopped for a requeue, as the one-process run does."""
+    import importlib
+    import signal
+    import socket
+
+    import torch.multiprocessing as mp
+    if torch.cuda.is_available() and torch.cuda.device_count() < cfg.gpus:
+        raise SystemExit(f"gpus={cfg.gpus}, but this job sees {torch.cuda.device_count()} GPU(s)")
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    stopped, procs = [], []
+
+    def pass_on(signum, frame):
+        stopped.append(signum)
+        log("SIGUSR1: passing it on to the training processes")
+        for p in (procs[0].processes if procs else []):
+            if p.is_alive():
+                os.kill(p.pid, signum)
+
+    signal.signal(signal.SIGUSR1, pass_on)
+    entry = importlib.import_module("galaxyclip3d.train_clip")._distributed_entry     # importable in the children
+    procs.append(mp.start_processes(entry, args=(dataclasses.asdict(cfg), port), nprocs=cfg.gpus, join=False,
+                                    start_method="spawn"))
+    while not procs[0].join():
+        pass
+    if stopped:
+        sys.exit(3)
+
+
+def _write_text_atomic(path: Path, text: str) -> None:
+    """Replace a file that other training processes may be reading at that moment: they see the old or the new
+    content, never the emptied file that Path.write_text leaves while it writes (which crashed f15's first start)."""
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(text)
+    os.replace(tmp, path)
+
+
+def train(cfg: TrainConfig, rank: int = 0, world: int = 1, port: int = 0) -> None:
+    """One training process: the whole run on one GPU (world 1), or one GPU's share of it (run_distributed)."""
+    install_requeue_handler()
+    main_rank = rank == 0
+    say = log if main_rank else (lambda msg: None)
+    gather_group = None
+    if world > 1:
+        from datetime import timedelta
+        if torch.cuda.is_available():
+            torch.cuda.set_device(rank)
+        backend = "nccl" if torch.cuda.is_available() else "gloo"
+        dist.init_process_group(backend, init_method=f"tcp://127.0.0.1:{port}", rank=rank, world_size=world,
+                                timeout=timedelta(minutes=60))
+        gather_group = dist.new_group(backend=backend)
     out = Path(cfg.out_dir)
     out.mkdir(parents=True, exist_ok=True)
-    (out / "config.json").write_text(json.dumps(dataclasses.asdict(cfg), indent=1) + "\n")
+    if main_rank:
+        (out / "config.json").write_text(json.dumps(dataclasses.asdict(cfg), indent=1) + "\n")
     torch.manual_seed(cfg.seed)
     np.random.seed(cfg.seed % 2**32)
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    if torch.cuda.is_available():
+        device = torch.device(f"cuda:{rank}" if world > 1 else "cuda")
+    else:
+        device = torch.device("cpu")
     amp_dtype = {"bf16": torch.bfloat16, "fp16": torch.float16}.get(cfg.amp) if device.type == "cuda" else None
     if device.type == "cuda":
         torch.backends.cuda.matmul.allow_tf32 = True
@@ -371,13 +530,28 @@ def main(argv=None) -> None:
         stats = json.loads(stats_path.read_text())
     else:
         stats = json.loads(Path(cfg.feature_stats).read_text()) if cfg.feature_stats else None
-    train_ds, val_ds = build_datasets(cfg, stats)
+    if world > 1 and stats is None:                 # the first GPU computes them, the others read its file
+        if main_rank:
+            train_ds, val_ds = build_datasets(cfg, None)
+            _write_text_atomic(stats_path, json.dumps(getattr(train_ds, "stats", None), indent=1) + "\n")
+        dist.barrier()
+        if not main_rank:
+            train_ds, val_ds = build_datasets(cfg, json.loads(stats_path.read_text()))
+    else:
+        train_ds, val_ds = build_datasets(cfg, stats)
     run_stats = getattr(train_ds, "stats", None)
-    if run_stats is not None:
-        stats_path.write_text(json.dumps(run_stats, indent=1) + "\n")
+    if run_stats is not None and main_rank:         # atomic: the other GPUs may still be reading the file
+        _write_text_atomic(stats_path, json.dumps(run_stats, indent=1) + "\n")
+    if cfg.max_val_galaxies:
+        val_ds = torch.utils.data.Subset(val_ds, range(min(cfg.max_val_galaxies, len(val_ds))))
+    per_gpu = cfg.batch_size // world
     loader_kw = dict(num_workers=cfg.workers, pin_memory=device.type == "cuda",
                      persistent_workers=cfg.workers > 0)
-    if cfg.sampler == "mass_balanced":
+    if world > 1:
+        sampler = torch.utils.data.distributed.DistributedSampler(train_ds, num_replicas=world, rank=rank, shuffle=True,
+                                                                  seed=cfg.seed, drop_last=True)
+        train_loader = torch.utils.data.DataLoader(train_ds, per_gpu, sampler=sampler, drop_last=True, **loader_kw)
+    elif cfg.sampler == "mass_balanced":
         sampler = MassBalancedSampler(train_ds, seed=cfg.seed)
         train_loader = torch.utils.data.DataLoader(train_ds, cfg.batch_size, sampler=sampler, drop_last=True,
                                                    **loader_kw)
@@ -385,7 +559,7 @@ def main(argv=None) -> None:
         sampler = None
         train_loader = torch.utils.data.DataLoader(train_ds, cfg.batch_size, shuffle=True, drop_last=True,
                                                    generator=torch.Generator().manual_seed(cfg.seed), **loader_kw)
-    val_loader = torch.utils.data.DataLoader(val_ds, cfg.batch_size, shuffle=False, **loader_kw)
+    val_loader = torch.utils.data.DataLoader(val_ds, per_gpu, shuffle=False, **loader_kw) if main_rank else None
     steps_per_epoch = len(train_loader) if not cfg.max_steps_per_epoch else min(len(train_loader),
                                                                                 cfg.max_steps_per_epoch)
 
@@ -416,22 +590,27 @@ def main(argv=None) -> None:
         if zclip is not None and ck.get("zclip"):
             zclip.__dict__.update(ck["zclip"])
         start_epoch, step, history, best = ck["epoch"], ck["global_step"], ck["history"], ck.get("best", -1.0)
-        log(f"resumed from {latest} at epoch {start_epoch}")
+        say(f"resumed from {latest} at epoch {start_epoch}")
+    net = None
+    if world > 1:
+        from torch.nn.parallel import DistributedDataParallel
+        net = DistributedDataParallel(_WithTemperature(model), device_ids=[rank] if device.type == "cuda" else None,
+                                      broadcast_buffers=False)
 
     wb = None
-    if cfg.wandb:
+    if cfg.wandb and main_rank:
         try:
             import wandb
             wb = wandb.init(project=cfg.wandb_project, name=cfg.run_name, id=stable_wandb_id(cfg.run_name, str(out)),
                             resume="allow", config=dataclasses.asdict(cfg), dir=str(out))
         except Exception as e:                                            # noqa: BLE001
             log(f"W&B unavailable ({e}); logging to history.json only")
-    install_requeue_handler()
     defaults = {f.name: f.default_factory() if f.default is dataclasses.MISSING else f.default
                 for f in dataclasses.fields(TrainConfig)}
-    log(f"{cfg.encoder} encoders, {n_params / 1e6:.1f} M parameters, on {device}; train {len(train_ds):,} galaxies "
-        f"({steps_per_epoch} steps of {cfg.batch_size}), val {len(val_ds):,}; rotation {cfg.rotation}"
-        f"{' + mirror' if cfg.mirror else ''}; control {cfg.control}" +
+    say(f"{cfg.encoder} encoders, {n_params / 1e6:.1f} M parameters, on {device}"
+        + (f" and {world - 1} more GPU(s) ({per_gpu} galaxies each per step)" if world > 1 else "")
+        + f"; train {len(train_ds):,} galaxies ({steps_per_epoch} steps of {cfg.batch_size}), val {len(val_ds):,}; "
+        f"rotation {cfg.rotation}{' + mirror' if cfg.mirror else ''}; control {cfg.control}" +
         "".join(f"; {k} {getattr(cfg, k)}" for k in ("radius", "size_input", "positions", "velocities",
                                                      "position_unit_kpc", "velocity_unit_kms", "points", "repeat_points",
                                                      "min_particles", "modalities",
@@ -444,7 +623,9 @@ def main(argv=None) -> None:
                                                      "nx_width", "nx_centres", "nx_neighbours", "nx_widths",
                                                      "nx_blocks", "nx_expansion", "vn_widths", "vn_scalar_widths",
                                                      "vn_checkpoint", "pointnet_checkpoint", "snapshots",
-                                                     "val_snapshots")
+                                                     "val_snapshots", "gpus", "max_val_galaxies", "queue_size",
+                                                     "queue_start_epoch", "queue_ramp_step", "queue_ramp_every",
+                                                     "queue_max", "queue_mask_twins")
                 if getattr(cfg, k) != defaults[k]))
 
     def eval_model():
@@ -470,15 +651,21 @@ def main(argv=None) -> None:
             wb.log({f"val/{k}": v for k, v in res.items()}, step=step)
 
     if start_epoch == 0 and not history["val"]:
-        report(0, eval_model())
+        if main_rank:
+            report(0, eval_model())
+        if world > 1:
+            dist.barrier()
 
     gen = torch.Generator(device=device).manual_seed(cfg.seed)
     mods = tuple(cfg.modalities)
     train_pairs = pairs(mods, anchor="stars" if cfg.loss_pairs == "stars_anchor" else None)
+    queue = GalaxyQueue(mods) if cfg.queue_size > 0 else None
     for epoch in range(start_epoch, cfg.epochs):
         model.train()
         if sampler is not None:
             sampler.set_epoch(epoch)
+        if queue is not None:
+            queue.resize(queue_rows(cfg, epoch + 1))
         t0, wait, losses, pair_sum, n = time.time(), 0.0, 0.0, {}, 0
         tw = time.time()
         for i, batch in enumerate(train_loader):
@@ -487,10 +674,24 @@ def main(argv=None) -> None:
             wait += time.time() - tw
             clouds, mask = to_device(batch, device, mods)
             with torch.autocast(device.type, dtype=amp_dtype, enabled=amp_dtype is not None):
-                emb = model(clouds)
+                if net is not None:
+                    emb, temp = net(clouds)
+                else:
+                    emb = model(clouds)
+            if net is not None:
+                emb, mask = _gather_batch(emb, mask, gather_group)
+            else:
+                temp = model.temperature()
             if cfg.control == "shuffle_pairs":
                 emb, mask = shuffle_partners(emb, mask, gen, modalities=mods)
-            loss, pair = masked_all_pairs_loss(emb, mask, model.temperature(), modalities=mods, pair_list=train_pairs)
+            if queue is not None and queue.size:
+                ids, lineage = galaxy_ids(batch, device)
+                loss, pair = masked_all_pairs_loss(emb, mask, temp, modalities=mods, pair_list=train_pairs,
+                                                   queue=queue.negatives(), ids=ids, lineage=lineage,
+                                                   mask_twins=cfg.queue_mask_twins)
+                queue.push(emb, mask, ids, lineage)      # after reading it: a batch is never its own negative
+            else:
+                loss, pair = masked_all_pairs_loss(emb, mask, temp, modalities=mods, pair_list=train_pairs)
             opt.zero_grad(set_to_none=True)
             scaler.scale(loss).backward()
             scaler.unscale_(opt)
@@ -509,9 +710,19 @@ def main(argv=None) -> None:
             for k, v in pair.items():
                 pair_sum[k] = pair_sum.get(k, 0.0) + v
             n += 1
-            if should_stop():
-                save_latest(epoch)
-                log(f"stop signal: saved {latest} at epoch {epoch} (step {step}); exiting for requeue")
+            stop = should_stop()
+            if world > 1:                          # every GPU stops at the same step
+                flag = torch.tensor([float(stop)], device=device)
+                dist.all_reduce(flag, op=dist.ReduceOp.MAX)
+                stop = bool(flag.item())
+            if stop:
+                if main_rank:
+                    save_latest(epoch)
+                say(f"stop signal: saved {latest} at epoch {epoch} (step {step}); exiting for requeue")
+                if world > 1:
+                    dist.barrier()
+                    dist.destroy_process_group()
+                    return
                 sys.exit(3)
             tw = time.time()
         epoch_s = time.time() - t0
@@ -523,28 +734,68 @@ def main(argv=None) -> None:
         history["epoch_s"].append(epoch_s)
         history["data_wait_s"].append(wait)
         gpu_gb = torch.cuda.max_memory_allocated(device) / 2**30 if device.type == "cuda" else float("nan")
+        if world > 1 and device.type == "cuda":    # the largest peak of the GPUs
+            peak = torch.tensor([gpu_gb], device=device)
+            dist.all_reduce(peak, op=dist.ReduceOp.MAX)
+            gpu_gb = float(peak.item())
         history.setdefault("gpu_peak_gb", []).append(gpu_gb)       # peak since the start of this process
-        log(f"epoch {epoch + 1}/{cfg.epochs}: loss {losses / max(n, 1):.3f}, lr {sched.get_last_lr()[0]:.2e}, "
+        if queue is not None:
+            history.setdefault("queue", []).append(queue.size)
+        say(f"epoch {epoch + 1}/{cfg.epochs}: loss {losses / max(n, 1):.3f}, lr {sched.get_last_lr()[0]:.2e}, "
             f"temperature {float(model.temperature().detach()):.3f}, {epoch_s:.1f} s ({wait / max(epoch_s, 1e-9):.0%} waiting "
             f"for data)" + (f", GPU memory peak {gpu_gb:.1f} GB" if device.type == "cuda" else "")
-            + (f", {zclip.n_spikes} clipped steps" if zclip is not None else ""))
+            + (f", {zclip.n_spikes} clipped steps" if zclip is not None else "")
+            + (f", queue {queue.size:,} (effective batch {cfg.batch_size + queue.size:,})" if queue is not None else ""))
         if wb is not None:
             wb.log({"train/loss": losses / max(n, 1), "train/lr": sched.get_last_lr()[0], "train/epoch_s": epoch_s,
                     "train/temperature": float(model.temperature().detach()), "train/gpu_peak_gb": gpu_gb,
+                    **({"train/queue": queue.size} if queue is not None else {}),
                     **{f"train/{k}": v / max(n, 1) for k, v in pair_sum.items()}}, step=step)
+        diverged = not math.isfinite(losses / max(n, 1))      # NaN weights never recover: stop, don't burn the GPU
+        if world > 1:                                          # all GPUs stop together (no one left at a barrier)
+            flag = torch.tensor([float(diverged)], device=device)
+            dist.all_reduce(flag, op=dist.ReduceOp.MAX)
+            diverged = bool(flag.item())
+        if diverged:
+            if main_rank:
+                (out / "history.json").write_text(json.dumps(history) + "\n")
+            if world > 1:
+                dist.destroy_process_group()
+            raise SystemExit(f"epoch {epoch + 1}: training loss {losses / max(n, 1)}, the weights are no longer finite; "
+                             f"stopped (latest.pt and best.pt keep earlier epochs)")
         if (epoch + 1) % cfg.eval_every == 0 or epoch + 1 == cfg.epochs:
-            res = eval_model()
-            report(epoch + 1, res)
-            if res["r1/mean_no_gas_hi"] > best:
-                best = res["r1/mean_no_gas_hi"]
-                weights = (ema_model if ema_model is not None else model).state_dict()
-                save_checkpoint(out / "best.pt", model_state=weights, epoch=epoch + 1, global_step=step,
-                                config=dataclasses.asdict(cfg), extra={"val": res, "feature_stats": run_stats})
-        save_latest(epoch + 1)
-    (out / "history.json").write_text(json.dumps(history) + "\n")
-    log(f"done: best val R@1 without gas-HI {best:.1%}")
+            if main_rank:
+                res = eval_model()
+                report(epoch + 1, res)
+                if res["r1/mean_no_gas_hi"] > best:
+                    best = res["r1/mean_no_gas_hi"]
+                    weights = (ema_model if ema_model is not None else model).state_dict()
+                    save_checkpoint(out / "best.pt", model_state=weights, epoch=epoch + 1, global_step=step,
+                                    config=dataclasses.asdict(cfg), extra={"val": res, "feature_stats": run_stats})
+            if world > 1:
+                dist.barrier()
+        if main_rank:
+            save_latest(epoch + 1)
+    if main_rank:
+        (out / "history.json").write_text(json.dumps(history) + "\n")
+    say(f"done: best val R@1 without gas-HI {best:.1%}")
     if wb is not None:
         wb.finish()
+    if world > 1:
+        dist.barrier()
+        dist.destroy_process_group()
+
+
+def main(argv=None) -> None:
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("--config")
+    ap.add_argument("--set", nargs="*", action="extend", default=[], metavar="KEY=VALUE")
+    args = ap.parse_args(argv)
+    cfg = TrainConfig.from_file(args.config, args.set)
+    if cfg.gpus > 1:
+        run_distributed(cfg)
+    else:
+        train(cfg)
 
 
 if __name__ == "__main__":

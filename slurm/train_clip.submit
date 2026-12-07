@@ -8,6 +8,8 @@
 # the environment copies another dataset, e.g. tng50-1.pointclouds/complete (six snapshots, 279 GB, ~5 min; its Stage E
 # training galaxies hold 204 GB, so give such jobs --mem=280G for the page cache, and more CPUs with WORKERS=N).
 # Checkpoints go to the config's out_dir in the repo; a requeued job resumes from its latest.pt.
+# Several GPUs of one node (one contrastive batch shared out over them): set `gpus` in the config and submit with
+# --gres=gpu:<gpus>; batch_size stays the whole batch and WORKERS is per GPU (e.g. configs/clip_stage_f_f15.json).
 #
 # Cluster rules this keeps:
 #   * --account=cai_ivs and --gres-flags=enforce-binding on every GPU job; submit with `env -u SLURM_JOB_ID sbatch`

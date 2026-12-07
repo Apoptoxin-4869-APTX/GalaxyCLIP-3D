@@ -107,13 +107,16 @@ r = masked_recall(rand, m2)
 assert r["r1/mean"] < 0.05 and r["r10/mean"] < 0.15, r["r1/mean"]
 same = {m: torch.ones(N, 8) / 8 ** 0.5 for m in MODALITIES}
 assert masked_recall(same, m2)["r1/mean"] == 0.0, "ties count against: a collapsed model scores zero"
+nan_emb = {m: torch.full((N, 8), float("nan")) for m in MODALITIES}
+assert masked_recall(nan_emb, m2)["r1/mean"] == 0.0, "NaN embeddings score zero (f16's NaN model scored 100%)"
+assert masked_recall(nan_emb, m2, groups=torch.arange(N) % 4)["r1/mean"] == 0.0, "also among mass-matched galaxies"
 groups = torch.arange(N) % 4
 r = masked_recall(rand, m2, groups=groups)
 assert abs(r["gallery/stars->dm"] - 50) < 1e-9 and abs(r["chance/stars->dm"] - 0.02) < 1e-9
 gh = masked_recall(perfect, m2)
 assert "r1/gas->hi" in gh and gh["r1/mean_no_gas_hi"] == 1.0
-print("PASS masked recall: perfect embeddings 100%, random near chance, ties count against, galleries follow the "
-      "masks, mass groups shrink the gallery, gas-HI kept out of the second mean")
+print("PASS masked recall: perfect embeddings 100%, random near chance, ties and NaN count against, galleries follow "
+      "the masks, mass groups shrink the gallery, gas-HI kept out of the second mean")
 
 # ---------------------------------------------------------------- encoders
 for kind, extra in (("pointnet", {}), ("patch", {}), ("patch", {"patch_centres": "radial"}),
@@ -958,5 +961,142 @@ print("PASS Stage F: radius full and size_input reach the datasets; a run with t
       "every encoder one input wider, and hiding log_size (drop_inputs) restores the plain widths and makes it "
       "irrelevant; principal axes leave it alone; size_input at a sphere, log_size without it, an unknown radius "
       "and a dark-matter aperture with whole galaxies are refused")
+
+# memory queue: GalaxyCLIP-2D's queue of extra negatives in the 3D trainer (queue.GalaxyQueue, queue_rows)
+from galaxyclip3d.multimodal import queued_info_nce_loss                               # noqa: E402
+from galaxyclip3d.queue import GalaxyQueue                                             # noqa: E402
+
+f16 = train_clip.TrainConfig.from_file(str(REPO / "configs/clip_stage_f_f16.json"), [])
+assert [train_clip.queue_rows(f16, e) for e in (1, 10, 11, 12, 85, 86, 87, 600)] == \
+    [0, 0, 64, 128, 4800, 4864, 4864, 4864], "f16: 64 more per epoch from epoch 11, at most 20 batches in all"
+assert train_clip.queue_rows(train_clip.TrainConfig(), 50) == 0, "no queue by default"
+every3 = train_clip.TrainConfig(queue_size=8, queue_start_epoch=2, queue_ramp_step=8, queue_ramp_every=3)
+assert [train_clip.queue_rows(every3, e) for e in range(1, 9)] == [0, 8, 8, 8, 16, 16, 16, 24]
+
+qm, qd = ("stars", "dm", "gas"), 4
+
+
+def qbatch(start, b=4, gas=True):
+    """b galaxies numbered start.. whose embeddings hold their number; lineage = number // 2."""
+    e = {m: torch.zeros(b, qd) + torch.arange(start, start + b, dtype=torch.float32)[:, None] for m in qm}
+    msk = torch.ones(b, 3, dtype=torch.bool)
+    msk[:, 2] = gas
+    num = torch.arange(start, start + b)
+    return e, msk, num, num // 2
+
+
+q = GalaxyQueue(qm)
+q.resize(6)
+for s in (0, 4, 8):
+    q.push(*qbatch(s))
+assert q.filled == 6 and sorted(q.negatives()["stars"][1].tolist()) == [6, 7, 8, 9, 10, 11], "full: the newest 6"
+q.resize(10)
+assert q.filled == 6 and q.ids[:6].tolist() == [6, 7, 8, 9, 10, 11], "growing keeps every row, oldest first"
+q.push(*qbatch(12, gas=False))
+neg = q.negatives()
+assert sorted(neg["dm"][1].tolist()) == list(range(6, 16)) and sorted(neg["gas"][1].tolist()) == list(range(6, 12)), \
+    "galaxies without gas are no gas negatives"
+assert torch.equal(neg["stars"][0][:, 0], neg["stars"][1].float()) and torch.equal(neg["stars"][2], neg["stars"][1] // 2)
+q.resize(3)
+assert q.filled == 3 and q.ids.tolist() == [13, 14, 15], "shrinking keeps the newest rows"
+q.push(*qbatch(16, b=2))
+assert sorted(q.negatives()["stars"][1].tolist()) == [15, 16, 17], "the oldest rows are overwritten first"
+q.resize(0)
+assert q.negatives() == {} and q.emb is None
+
+torch.manual_seed(1)
+nb, lab = 8, torch.arange(8)
+zq = {m: torch.nn.functional.normalize(torch.randn(nb, qd), dim=1) for m in qm}
+m3, gid = torch.ones(nb, 3, dtype=torch.bool), torch.arange(nb)
+plain, _ = masked_all_pairs_loss(zq, m3, 0.1, modalities=qm)
+empty, _ = masked_all_pairs_loss(zq, m3, 0.1, modalities=qm, queue={}, ids=gid, lineage=gid)
+assert torch.equal(plain, empty), "an empty queue leaves the 2D loss"
+other = {m: torch.nn.functional.normalize(torch.randn(5, qd), dim=1) for m in qm}
+got = queued_info_nce_loss(zq["stars"], zq["dm"], 0.1, (other["stars"], gid[:5] + 100, gid[:5] + 100),
+                           (other["dm"], gid[:5] + 100, gid[:5] + 100), gid, gid)
+ce = torch.nn.functional.cross_entropy
+want = 0.5 * (ce(torch.cat([zq["stars"] @ zq["dm"].t(), zq["stars"] @ other["dm"].t()], 1) / 0.1, lab)
+              + ce(torch.cat([zq["dm"] @ zq["stars"].t(), zq["dm"] @ other["stars"].t()], 1) / 0.1, lab))
+assert torch.allclose(got, want, atol=1e-6) and got > info_nce_loss(zq["stars"], zq["dm"], 0.1), \
+    "queued rows are extra columns of the logits"
+za = torch.nn.functional.normalize(torch.randn(nb, qd), dim=1)          # a well-trained pair: partners nearly equal
+zb = torch.nn.functional.normalize(za + 0.05 * torch.randn(nb, qd), dim=1)
+sim, eye = za @ zb.t() / 0.1, torch.eye(nb, dtype=torch.bool)
+own_masked = 0.5 * (ce(torch.cat([sim, sim.masked_fill(eye, float("-inf"))], 1), lab)
+                    + ce(torch.cat([sim.t(), sim.t().masked_fill(eye, float("-inf"))], 1), lab))
+got = queued_info_nce_loss(za, zb, 0.1, (za, gid, gid), (zb, gid, gid), gid, gid)
+assert torch.allclose(got, own_masked, atol=1e-6), "a galaxy's own queued copy is never its negative"
+unmasked = queued_info_nce_loss(za, zb, 0.1, (za, gid + 100, gid), (zb, gid + 100, gid), gid, gid)
+assert unmasked > got + 0.5, "as a negative, its own copy would count its partner against it (about log 2)"
+twins = queued_info_nce_loss(za, zb, 0.1, (za, gid + 100, gid), (zb, gid + 100, gid), gid, gid, mask_twins=True)
+assert torch.allclose(twins, own_masked, atol=1e-6), "mask_twins drops queued rows of the same lineage"
+nolin = torch.full_like(gid, -1)
+unknown = queued_info_nce_loss(za, zb, 0.1, (za, gid + 100, nolin), (zb, gid + 100, nolin), gid, nolin,
+                               mask_twins=True)
+assert torch.allclose(unknown, unmasked, atol=1e-6), "an unknown lineage (-1) makes no twins"
+log_t = torch.tensor(0.1).log().requires_grad_(True)                # a learned temperature, as f14-f16 use
+learned = queued_info_nce_loss(za, zb, log_t.exp(), (za, gid, gid), (zb, gid, gid), gid, gid, mask_twins=True)
+learned.backward()
+assert torch.allclose(learned, own_masked, atol=1e-6) and torch.isfinite(log_t.grad), \
+    "with its own copy queued and a learned temperature, the temperature's gradient stays finite (f16's NaN)"
+
+
+class SyntheticIds(Synthetic):
+    """Synthetic galaxies with the ids the queue needs: two snapshots per lineage."""
+
+    def __getitem__(self, i):
+        item = super().__getitem__(i)
+        item.update(snapshot=99 - 8 * (i % 2), subhalo=i, z0_subhalo=i // 2)
+        return item
+
+
+build_before = train_clip.build_datasets
+train_clip.build_datasets = lambda cfg, stats=None: (SyntheticIds(96, 1, False), SyntheticIds(40, 2, True))
+qrun = ["queue_size=16", "queue_start_epoch=2", "queue_ramp_step=16", "queue_max=32", "learn_temperature=true"]
+train_clip.main(["--set", *common, "epochs=4", *qrun, f"out_dir=\"{tmp / 'queue'}\""])
+qh = json.loads((tmp / "queue" / "history.json").read_text())
+assert qh["queue"] == [0, 16, 32, 32] and all(np.isfinite(qh["train_loss"])), qh.get("queue")
+train_clip.main(["--set", *common, "epochs=5", *qrun, f"out_dir=\"{tmp / 'queue'}\""])
+qh = json.loads((tmp / "queue" / "history.json").read_text())
+assert qh["queue"] == [0, 16, 32, 32, 32] and len(qh["train_loss"]) == 5, "a resumed run refills the queue"
+train_clip.build_datasets = lambda cfg, stats=None: (SyntheticIds(96, 1, True), SyntheticIds(40, 2, True))
+train_clip.main(["--set", *common, "epochs=2", f"out_dir=\"{tmp / 'noq'}\""])
+train_clip.main(["--set", *common, "epochs=2", "queue_size=16", "queue_start_epoch=3", f"out_dir=\"{tmp / 'lateq'}\""])
+assert json.loads((tmp / "noq" / "history.json").read_text())["train_loss"] == \
+    json.loads((tmp / "lateq" / "history.json").read_text())["train_loss"], "before its first epoch the queue is idle"
+loss_before = train_clip.masked_all_pairs_loss
+calls = [0]
+
+
+def diverging_loss(*args, **kwargs):            # finite for the first epoch (6 steps), NaN from the second
+    calls[0] += 1
+    loss, parts = loss_before(*args, **kwargs)
+    return (loss * float("nan") if calls[0] > 6 else loss), parts
+
+
+train_clip.masked_all_pairs_loss = diverging_loss
+try:
+    train_clip.main(["--set", *common, "epochs=4", f"out_dir=\"{tmp / 'nan'}\""])
+    raise AssertionError("a run whose loss turns NaN should stop")
+except SystemExit as stop:
+    assert "no longer finite" in str(stop), stop
+finally:
+    train_clip.masked_all_pairs_loss = loss_before
+nh = json.loads((tmp / "nan" / "history.json").read_text())
+assert len(nh["train_loss"]) == 2 and np.isfinite(nh["train_loss"][0]) and not np.isfinite(nh["train_loss"][1])
+assert load_checkpoint(tmp / "nan" / "best.pt")["epoch"] == 1, "best.pt keeps the last finite epoch"
+train_clip.build_datasets = build_before
+for bad in (["queue_size=16", "gpus=2"], ["queue_size=16", 'control="shuffle_pairs"'], ["queue_start_epoch=0"],
+            ["queue_size=-1"], ["queue_ramp_every=0"]):
+    try:
+        train_clip.TrainConfig.from_file(None, bad)
+        raise AssertionError(f"{bad} should be refused")
+    except SystemExit:
+        pass
+print("PASS memory queue: f16's schedule (64 more per epoch from epoch 11 to 20 batches), the queue keeps the "
+      "newest galaxies with their modalities and ids through growing and shrinking, queued rows are extra logit "
+      "columns, a galaxy's own copy (and with mask_twins its twins) is never its negative, runs ramp the queue and "
+      "refill it on resume, it is idle before its first epoch, a learned temperature keeps finite gradients with own "
+      "copies queued, a run whose loss turns NaN stops, and it is refused with several GPUs or a control")
 shutil.rmtree(tmp, ignore_errors=True)
 print("ALL TESTS PASSED")

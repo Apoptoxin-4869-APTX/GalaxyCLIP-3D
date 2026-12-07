@@ -1,0 +1,141 @@
+{
+ "run_name": "f15_full_pointnet2_independent_p32768_b1024",
+ "out_dir": "outputs/clip/stage_f/f15_full_pointnet2_independent_p32768_b1024",
+ "data": "/cluster/projects/ska/illustris/tng50-1.pointclouds/complete",
+ "radius": "full",
+ "positions": "kpc",
+ "velocities": "kms",
+ "position_unit_kpc": 100.0,
+ "velocity_unit_kms": 200.0,
+ "snapshots": null,
+ "val_snapshots": null,
+ "rotation": "independent",
+ "mirror": true,
+ "gas_required": false,
+ "points": 32768,
+ "repeat_points": true,
+ "common_radii": null,
+ "inputs": "all",
+ "drop_inputs": [],
+ "point_invariants": false,
+ "principal_axes": false,
+ "dm_aperture": "stellar",
+ "rvmax_subset": false,
+ "min_particles": 8192,
+ "modalities": [
+  "stars",
+  "dm",
+  "gas"
+ ],
+ "encoder": "pointnet2",
+ "width": 384,
+ "depth": 6,
+ "heads": 6,
+ "patches": 128,
+ "patch_size": 32,
+ "patch_centres": "fps",
+ "pointnet_widths": [
+  128,
+  256,
+  512,
+  1024
+ ],
+ "pointnet_checkpoint": false,
+ "sa_centres": [
+  512,
+  128
+ ],
+ "sa_neighbours": [
+  32,
+  32
+ ],
+ "sa_widths": [
+  [
+   64,
+   64,
+   128
+  ],
+  [
+   128,
+   128,
+   256
+  ]
+ ],
+ "sa_sampling": "radial",
+ "nx_width": 32,
+ "nx_centres": [
+  1024,
+  512,
+  256,
+  128
+ ],
+ "nx_neighbours": [
+  32,
+  32,
+  32,
+  32
+ ],
+ "nx_widths": [
+  64,
+  128,
+  256,
+  256
+ ],
+ "nx_blocks": [
+  1,
+  2,
+  1,
+  1
+ ],
+ "nx_expansion": 4,
+ "vn_widths": [
+  32,
+  64,
+  128,
+  256
+ ],
+ "vn_scalar_widths": [
+  64,
+  128,
+  256,
+  512
+ ],
+ "vn_checkpoint": false,
+ "shared_encoder": false,
+ "dropout": 0.0,
+ "encoder_dim": 512,
+ "embed_dim": 512,
+ "temperature": 0.07,
+ "learn_temperature": true,
+ "loss_pairs": "all",
+ "batch_size": 1024,
+ "gpus": 4,
+ "epochs": 600,
+ "lr": 0.002,
+ "min_lr_ratio": 0.0,
+ "weight_decay": 0.05,
+ "warmup_epochs": 10,
+ "betas": [
+  0.9,
+  0.999
+ ],
+ "zclip": true,
+ "zclip_z": 2.5,
+ "zclip_warmup": 20,
+ "ema_decay": 0.0,
+ "amp": "bf16",
+ "sampler": "uniform",
+ "workers": 18,
+ "seed": 4869,
+ "control": "none",
+ "eval_every": 5,
+ "ks": [
+  1,
+  5,
+  10
+ ],
+ "mass_bin_dex": 0.5,
+ "max_steps_per_epoch": 0,
+ "wandb": true,
+ "wandb_project": "galaxyclip3d"
+}

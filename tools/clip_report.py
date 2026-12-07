@@ -220,7 +220,7 @@ def hits(npz: Path):
             hh = []
             for q, g in ((za, zb), (zb, za)):
                 sim = q @ g.T
-                hh.append((((sim >= sim.diagonal()[:, None]).sum(1) - 1) < 1).astype(np.float64))
+                hh.append((((~(sim < sim.diagonal()[:, None])).sum(1) - 1) < 1).astype(np.float64))  # NaN = miss
             out[f"{a}-{b}"] = (rows, hh[0], hh[1])
     return out, len(mask)
 
