@@ -225,12 +225,12 @@ galaxy for 35% (stars→gas), 31% (stars→HI) and 10% (stars→dark matter) of 
 
 | Piece | Code |
 |---|---|
-| masked all-pairs InfoNCE, masked full-gallery recall (2D functions untouched) | `galaxyclip3d/multimodal.py` |
+| masked all-pairs InfoNCE, optionally with queued negatives, and masked full-gallery recall (2D functions untouched) | `galaxyclip3d/multimodal.py` |
 | encoders: PointNet (1.2 M parameters per modality), patch transformer à la Point-MAE (11.9 M), PointNet++ and PointNeXt (2.2 and 2.3 M at the Stage E settings) | `galaxyclip3d/models/` |
-| training (one GPU, bf16, AdamW + cosine, ZClip, optional EMA, requeue, W&B optional) | `galaxyclip3d/train_clip.py`, `configs/clip_*.json` |
+| training (one GPU or several of one node, bf16, AdamW + cosine, ZClip, optional EMA, optional memory queue, requeue, W&B optional) | `galaxyclip3d/train_clip.py`, `configs/clip_*.json` |
 | job: copies the dataset (v3, or `SOURCE_DATA`) to the node's local disk, excludes trinity, fresko and irvine | `slurm/train_clip.submit` |
 | properties for probes (halo mass, SFR, metallicities, colour, stellar age, HI mass) | `tools/build_targets.py` → `snap_099/targets.h5` |
-| tests (orientation, masked loss and recall, encoders, ablation options, principal axes, Vector Neurons, a short synthetic training run, scoring and probe helpers, Stage E settings) | `tests/test_clip.py` |
+| tests (orientation, masked loss and recall, encoders, ablation options, principal axes, Vector Neurons, a short synthetic training run, scoring and probe helpers, Stage E settings, the memory queue, the stop on a NaN loss) | `tests/test_clip.py` |
 
 ```bash
 env -u SLURM_JOB_ID sbatch slurm/train_clip.submit configs/clip_pointnet.json                    # PointNet baseline
@@ -239,8 +239,10 @@ env -u SLURM_JOB_ID sbatch slurm/train_clip.submit configs/clip_patch.json --set
 
 The trainer evaluates the untrained model first (epoch 0), then every `eval_every` epochs; `control=shuffle_pairs`
 re-pairs galaxies at random as a leak test (validation must stay at chance) and `rotation=shared` measures the
-orientation shortcut. Loader speed measured on honolulu: 454 ms per galaxy on a first read from shared storage, 27 ms
-from memory, 175 galaxies/s with 8 workers, hence the copy to local disk.
+orientation shortcut. A run stops with an error once an epoch's training loss is not finite (NaN weights never
+recover), and recall counts NaN scores as misses, so a diverged model scores zero. Loader speed measured on honolulu:
+454 ms per galaxy on a first read from shared storage, 27 ms from memory, 175 galaxies/s with 8 workers, hence the copy
+to local disk.
 
 Ablation settings for Phase C, all off by default:
 
@@ -540,6 +542,9 @@ snapshots at once (4,561 galaxies). Each has its config in `configs/clip_stage_f
 | f11 | f03 with 16,384 points (`repeat_points`) |
 | f12 | f05 with 16,384 points and patches of 128 points (`repeat_points`) |
 | f13 | PointNet + learned frame |
+| f14 | f03 with 32,768 points (`repeat_points`) |
+| f15 | f14 on four GPUs: batch 1,024 (256 per GPU), learning rate 2e-3 |
+| f16 | f14 with a memory queue: 64 queued galaxies from epoch 11, 64 more every epoch, at most 4,864 |
 
 `repeat_points=true` lets `points` exceed `min_particles` on a raw store: a galaxy with fewer particles of a type than
 `points` uses each of them once and draws only the rest again by weight, so f11 and f12 keep the galaxies with 8,192 to
@@ -555,6 +560,21 @@ alone give ill-conditioned frames) and takes the place of `principal_axes`; `vn_
 close to symmetric under x → −x, so such frames move far more between two draws of the same galaxy than the principal
 axes do (untrained network: median 25 / 104 / 11 degrees for stars / dark matter / gas, against 3–8 / 3 / 2–3).
 
+`gpus=N` (f15) shares one contrastive batch out over N GPUs of one node. `batch_size` stays the whole batch, each GPU
+embeds its share, and the embeddings are gathered from every GPU with their gradients, so each GPU's loss sees the whole
+batch's negatives. Rank 0 computes the feature statistics, validates, saves the checkpoints and logs. It needs
+`sampler="uniform"` and `control="none"`; submit with `--gres=gpu:N`, and `WORKERS` then counts loader workers per
+GPU. Against f14, f15 has four times the negatives per step but a quarter of the optimizer steps.
+
+`queue_size` > 0 (f16) adds a memory queue, GalaxyCLIP-2D's way to more negatives without a bigger batch: the
+embeddings of the most recent galaxies from earlier batches are kept, detached, and every query is also scored against
+the queued galaxies of the other modality; the positive stays its in-batch partner. The queue holds `queue_size`
+galaxies from epoch `queue_start_epoch` and grows by `queue_ramp_step` every `queue_ramp_every` epochs up to
+`queue_max` (0: no cap), since in 2D switching a large queue on at once collapsed retrieval. A galaxy's own queued copy
+is never its negative, and with `queue_mask_twins=true` neither are its other snapshots (same z = 0 descendant). The
+queue is not saved in checkpoints, so a resumed run refills it, and it needs one GPU and `control="none"`. More
+negatives raise the InfoNCE loss, so compare queue runs by validation recall, not by training loss.
+
 Every Stage F job needs `SOURCE_DATA` set to the raw store; without it `slurm/train_clip.submit` stages v3 and the run
 stops with an error. With `RUN_ONCE=<name>` and `--job-name=<name>`, one run can be submitted to several GPU types: a
 job ends at once if another job of that name is already running.
@@ -563,6 +583,8 @@ job ends at once if another job of that name is already running.
 export SOURCE_DATA=/cluster/projects/ska/illustris/tng50-1.pointclouds/complete
 WORKERS=44 env -u SLURM_JOB_ID sbatch --job-name=f02 --cpus-per-task=48 --mem=250G --nodelist=sanjose \
     slurm/train_clip.submit configs/clip_stage_f_f02.json
+WORKERS=18 env -u SLURM_JOB_ID sbatch --job-name=f15 --gres=gpu:4 --cpus-per-task=80 --mem=320G --nodelist=sanjose \
+    slurm/train_clip.submit configs/clip_stage_f_f15.json      # four GPUs, 18 loader workers each
 ```
 
 ## Code shared with GalaxyCLIP-2D
@@ -572,7 +594,7 @@ Copied from GalaxyCLIP-2D commit `12d8db8` (modality-agnostic, unchanged unless 
 | Module | Contents |
 |---|---|
 | `galaxyclip3d/losses.py` | symmetric InfoNCE (pairwise, anchor, all-pairs with optional queue), in-batch retrieval accuracy |
-| `galaxyclip3d/queue.py` | memory queue of extra negatives — the 2D model's queue, moved into a standalone class |
+| `galaxyclip3d/queue.py` | memory queue of extra negatives — the 2D model's queue, moved into a standalone class; `GalaxyQueue` (new) is the 3D trainer's, with per-modality masks and galaxy ids |
 | `galaxyclip3d/training.py` | ZClip adaptive gradient clipping, full-gallery R@k, progress printer, queue ramp schedule, `ModelEMA` (new) |
 | `galaxyclip3d/utils.py` | DDP helpers, SIGUSR1 requeue handling, atomic checkpoints, stable W&B run ids |
 | `slurm/train.submit.template` | multi-GPU job with requeue and data staging (cluster rules in the header) |
