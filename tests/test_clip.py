@@ -969,6 +969,19 @@ from galaxyclip3d.queue import GalaxyQueue                                      
 f16 = train_clip.TrainConfig.from_file(str(REPO / "configs/clip_stage_f_f16.json"), [])
 assert [train_clip.queue_rows(f16, e) for e in (1, 10, 11, 12, 85, 86, 87, 600)] == \
     [0, 0, 64, 128, 4800, 4864, 4864, 4864], "f16: 64 more per epoch from epoch 11, at most 20 batches in all"
+f17 = train_clip.TrainConfig.from_file(str(REPO / "configs/clip_stage_f_f17.json"), [])
+assert [train_clip.queue_rows(f17, e) for e in (10, 11, 15, 16, 20, 21, 385, 386, 600)] == \
+    [0, 64, 64, 128, 128, 192, 4800, 4864, 4864], "f17: 64 more every 5 epochs from epoch 11 (each step held 4 epochs)"
+f20 = train_clip.TrainConfig.from_file(str(REPO / "configs/clip_stage_f_f20.json"), [])
+assert [train_clip.queue_rows(f20, e) for e in (10, 11, 20, 21, 30, 31, 591, 600, 761)] == \
+    [0, 64, 64, 128, 128, 192, 3776, 3776, 4864], "f20: 64 more every 10 epochs from epoch 11 (3,776 by epoch 600)"
+f21 = train_clip.TrainConfig.from_file(str(REPO / "configs/clip_stage_f_f21.json"), [])
+assert [train_clip.queue_rows(f21, e) for e in (10, 11, 41, 51, 600)] == [0, 64, 256, 320, 3776] and \
+    not f21.learn_temperature and f21.temperature == 0.07, "f21: f20's schedule with the temperature fixed at 0.07"
+f22 = train_clip.TrainConfig.from_file(str(REPO / "configs/clip_stage_f_f22.json"), [])
+assert [train_clip.queue_rows(f22, e) for e in (10, 11, 20, 21, 31, 131, 171, 600)] == \
+    [0, 64, 64, 80, 96, 256, 320, 992] and not f22.learn_temperature and f22.temperature == 0.07, \
+    "f22: f21 with 16 more every 10 epochs instead of 64 (992 by epoch 600)"
 assert train_clip.queue_rows(train_clip.TrainConfig(), 50) == 0, "no queue by default"
 every3 = train_clip.TrainConfig(queue_size=8, queue_start_epoch=2, queue_ramp_step=8, queue_ramp_every=3)
 assert [train_clip.queue_rows(every3, e) for e in range(1, 9)] == [0, 8, 8, 8, 16, 16, 16, 24]
@@ -1093,7 +1106,8 @@ for bad in (["queue_size=16", "gpus=2"], ["queue_size=16", 'control="shuffle_pai
         raise AssertionError(f"{bad} should be refused")
     except SystemExit:
         pass
-print("PASS memory queue: f16's schedule (64 more per epoch from epoch 11 to 20 batches), the queue keeps the "
+print("PASS memory queue: f16's schedule (64 more per epoch from epoch 11 to 20 batches), f17's (64 more every "
+      "5 epochs), f20's (64 more every 10 epochs; f21 the same with tau fixed at 0.07, f22 with 16 more), the queue keeps the "
       "newest galaxies with their modalities and ids through growing and shrinking, queued rows are extra logit "
       "columns, a galaxy's own copy (and with mask_twins its twins) is never its negative, runs ramp the queue and "
       "refill it on resume, it is idle before its first epoch, a learned temperature keeps finite gradients with own "
