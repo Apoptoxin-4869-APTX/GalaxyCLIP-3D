@@ -349,6 +349,7 @@ def fig_redshift(out: Path, E: dict, has: dict, snap: np.ndarray, desc: np.ndarr
     z0_row = {int(d): i for i, (d, s) in enumerate(zip(desc, snap)) if s == Z0}
     rng = np.random.default_rng(seed)
     drift: dict = {}
+    ends: dict = {}
     zs = [redshift[s] for s in snaps]
     for m in MODS:
         med, lo, hi, base = [], [], [], []
@@ -368,8 +369,13 @@ def fig_redshift(out: Path, E: dict, has: dict, snap: np.ndarray, desc: np.ndarr
                                                                  "random_median": float(np.median(b))}
         ax.fill_between(zs, lo, hi, color=MOD_COLOUR[m], alpha=0.14, linewidth=0)
         ax.plot(zs, med, color=MOD_COLOUR[m], lw=1.8, label=MOD_NAME[m])
-        ax.text(zs[0] + 0.02, med[0], MOD_NAME[m], ha="left", va="center", fontsize=7, color=INK2, clip_on=False)
+        ends[m] = med[0]
         ax.plot(zs, base, color=MOD_COLOUR[m], lw=1.0, ls=(0, (3, 2)))
+    placed: list = []                                           # end labels, at least 0.05 apart
+    for m in sorted(ends, key=ends.get):
+        y = ends[m] if not placed else max(ends[m], placed[-1] + 0.05)
+        placed.append(y)
+        ax.text(zs[0] + 0.02, y, MOD_NAME[m], ha="left", va="center", fontsize=7, color=INK2, clip_on=False)
     style(ax, grid="y")
     axis_labels(ax, "redshift z", "similarity to its own z = 0 embedding")
     ax.set_xlim(0, max(zs))

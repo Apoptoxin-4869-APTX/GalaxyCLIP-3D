@@ -60,7 +60,8 @@ def run_dataset(cfg: TrainConfig, split: str, rotation: str | None = None, draw_
                              min_particles=cfg.min_particles or None,
                              modalities=cfg.modalities if modalities is None else modalities, size_input=cfg.size_input,
                              positions=cfg.positions, velocities=cfg.velocities, stats=stats,
-                             position_unit_kpc=cfg.position_unit_kpc, velocity_unit_kms=cfg.velocity_unit_kms)
+                             position_unit_kpc=cfg.position_unit_kpc, velocity_unit_kms=cfg.velocity_unit_kms,
+                             repeat_points=cfg.repeat_points)
 
 
 def spread(n: int, limit: int) -> list[int]:

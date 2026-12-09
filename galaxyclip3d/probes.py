@@ -85,9 +85,11 @@ def auc(y: np.ndarray, score: np.ndarray) -> float:
     return float((ranks[y].sum() - npos * (npos + 1) / 2) / (npos * nneg))
 
 
-def ridge_probe(xtr, ytr, xva, yva, xte=None, yte=None, score: str = "r2", alphas=ALPHAS) -> dict:
+def ridge_probe(xtr, ytr, xva, yva, xte=None, yte=None, score: str = "r2", alphas=ALPHAS,
+                return_pred: bool = False) -> dict:
     """Fit ridge regression on (xtr, ytr) for each strength in `alphas`, keep the one scoring best on the validation
-    set, and report its validation (and test) score. Features are standardized with the training mean and spread."""
+    set, and report its validation (and test) score. Features are standardized with the training mean and spread.
+    With return_pred, also return the test predictions ("pred_test")."""
     fn = r2 if score == "r2" else auc
     xtr, xva = np.asarray(xtr, np.float64), np.asarray(xva, np.float64)
     mu, sd = xtr.mean(0), xtr.std(0)
@@ -105,5 +107,8 @@ def ridge_probe(xtr, ytr, xva, yva, xte=None, yte=None, score: str = "r2", alpha
     out = {"alpha": best[0], "val": best[1], "n_train": len(ytr), "n_val": len(yva)}
     if xte is not None:
         zte = (np.asarray(xte, np.float64) - mu) / sd
-        out.update(test=fn(np.asarray(yte), zte @ best[2] + ym), n_test=len(yte))
+        pred = zte @ best[2] + ym
+        out.update(test=fn(np.asarray(yte), pred), n_test=len(yte))
+        if return_pred:
+            out["pred_test"] = pred
     return out

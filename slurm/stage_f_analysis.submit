@@ -1,0 +1,41 @@
+#!/bin/bash
+# Stage F analysis of one finished run (tools/stage_f_analysis.py): embeddings of its validation and training galaxies
+# on one GPU, then the numbers (misses, redshift, mass, probes) and tools/latent_space.py's maps on the CPU.
+#
+#   env -u SLURM_JOB_ID sbatch slurm/stage_f_analysis.submit outputs/clip/stage_f/f14_full_pointnet2_independent_p32768 \
+#       outputs/clip/stage_f/analysis/f14
+#
+# Figure and analysis jobs belong on fresko; while fresko is blocked they run on the V100s of the batch gpu partition
+# (torch 2.8 needs sm_70 or newer: never the P40s of salinas, hence gpu:v100sxm). The data is read from the shared
+# storage (one pass, no copy to /scratch). SOURCE_DATA=<folder> points at another dataset.
+#SBATCH --job-name=sf_analysis
+#SBATCH --partition=gpu
+#SBATCH --gres=gpu:v100sxm:1
+#SBATCH --gres-flags=enforce-binding
+#SBATCH --account=cai_ivs
+#SBATCH --nodes=1
+#SBATCH --ntasks=1
+#SBATCH --cpus-per-task=12
+#SBATCH --mem=48G
+#SBATCH --time=03:00:00
+#SBATCH --output=/cluster/home/magilolg/dev/GalaxyCLIP_3D/slurm/log/sfa_%j.out
+#SBATCH --error=/cluster/home/magilolg/dev/GalaxyCLIP_3D/slurm/log/sfa_%j.out
+
+set -uo pipefail
+PROJECT_DIR=/cluster/home/magilolg/dev/GalaxyCLIP_3D
+PYTHON=/cluster/home/magilolg/venvs/tts-fish/bin/python
+DATA="${SOURCE_DATA:-/cluster/projects/ska/illustris/tng50-1.pointclouds/complete}"
+RUN="${1:?give the run folder}"
+OUT="${2:?give the output folder}"
+CPUS="${SLURM_CPUS_PER_TASK:-12}"
+
+cd "${PROJECT_DIR}"
+export PYTHONPATH="${PROJECT_DIR}/pylibs:${PROJECT_DIR}"
+echo "[sfa] $(date) on $(hostname), job ${SLURM_JOB_ID:-none}, run ${RUN} -> ${OUT}, data ${DATA}"
+nvidia-smi --query-gpu=name,memory.total --format=csv,noheader
+"${PYTHON}" -s -u tools/stage_f_analysis.py embed --run "${RUN}" --data "${DATA}" --out "${OUT}" --device cuda \
+    --workers $(( CPUS - 1 )) --batch 32 || { echo "[sfa] embedding failed"; exit 1; }
+"${PYTHON}" -s -u tools/stage_f_analysis.py analyse --data "${DATA}" --out "${OUT}" || echo "[sfa] analyse failed"
+"${PYTHON}" -s -u tools/latent_space.py --run "${RUN}" --data "${DATA}" --targets "${DATA}" --out "${OUT}/latent" \
+    --device cpu --threads "${CPUS}" || echo "[sfa] latent_space failed"
+echo "[sfa] done $(date)"
