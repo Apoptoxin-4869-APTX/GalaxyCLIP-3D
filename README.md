@@ -545,6 +545,14 @@ snapshots at once (4,561 galaxies). Each has its config in `configs/clip_stage_f
 | f14 | f03 with 32,768 points (`repeat_points`) |
 | f15 | f14 on four GPUs: batch 1,024 (256 per GPU), learning rate 2e-3 |
 | f16 | f14 with a memory queue: 64 queued galaxies from epoch 11, 64 more every epoch, at most 4,864 |
+| f17 | f16 with 64 more every 5 epochs |
+| f18 | f14 + principal axes |
+| f19 | f16 with the temperature fixed at 0.07 |
+| f20 | f16 with 64 more every 10 epochs (GalaxyCLIP-2D's ramp) |
+| f21 | f20 with the temperature fixed at 0.07 |
+| f22 | f21 with 16 more every 10 epochs (cancelled before it started) |
+
+Stage F closed on 2026-12-09. f18 and f21 were cancelled at epochs 315 and 270, before their 600 epochs.
 
 `repeat_points=true` lets `points` exceed `min_particles` on a raw store: a galaxy with fewer particles of a type than
 `points` uses each of them once and draws only the rest again by weight, so f11 and f12 keep the galaxies with 8,192 to
@@ -575,6 +583,27 @@ is never its negative, and with `queue_mask_twins=true` neither are its other sn
 queue is not saved in checkpoints, so a resumed run refills it, and it needs one GPU and `control="none"`. More
 negatives raise the InfoNCE loss, so compare queue runs by validation recall, not by training loss.
 
+With `queue_normalize_negatives=true` (g10), each galaxy's negatives count its batch negatives over all its valid
+ones (batch and queued, its own copies left out), so together they weigh as much as the batch's own. A model that
+guesses then scores ln 256 at any queue size, and a galaxy the model already matches counts as little as in a plain
+batch, where with the plain sum and a long queue it would count almost as much as a hard one. The positive keeps its
+weight, so unlike rescaling the whole loss this changes training, and the push still goes to the hardest negatives
+of the whole pool.
+
+`queue_momentum` > 0 (g11) fills the queue from a momentum copy of the model, as MoCo and ALBEF do: an exponential
+moving average of the weights with that decay, updated after every step, embeds each batch again without gradients,
+and those embeddings are queued instead of the live ones. Without it the queued negatives come from the encoder as it
+was one or two steps before, which MoCo found fails to train. The copy is saved in checkpoints, and the epoch line
+reports the mean cosine between a galaxy's live and momentum embeddings. `min_temperature` (g13) sets the temperature's
+floor, 0.01 by default (CLIP's cap of 100 on the logit scale).
+
+`sogclr=true` (g15) replaces the queue with SogCLR's running normalizers (Yuan et al. 2022). Each galaxy is
+contrasted, in the loss's gradient, with all other training galaxies rather than with its batch: the denominator of
+its InfoNCE uses a running average, kept per galaxy and loss direction, of the batch's estimate of its mean negative
+term, mixed in with weight `sogclr_gamma` at each visit, and its positive counts 1/(N - 1) instead of 1/255. No old
+embedding is used. The logged loss stays the batch's plain InfoNCE; with `sogclr_gamma=1` and the batch as the
+whole set, the gradient is the plain one (the tests check it). One GPU, no queue.
+
 Every Stage F job needs `SOURCE_DATA` set to the raw store; without it `slurm/train_clip.submit` stages v3 and the run
 stops with an error. With `RUN_ONCE=<name>` and `--job-name=<name>`, one run can be submitted to several GPU types: a
 job ends at once if another job of that name is already running.
@@ -586,6 +615,165 @@ WORKERS=44 env -u SLURM_JOB_ID sbatch --job-name=f02 --cpus-per-task=48 --mem=25
 WORKERS=18 env -u SLURM_JOB_ID sbatch --job-name=f15 --gres=gpu:4 --cpus-per-task=80 --mem=320G --nodelist=sanjose \
     slurm/train_clip.submit configs/clip_stage_f_f15.json      # four GPUs, 18 loader workers each
 ```
+
+### Stage G: no galaxy in both training and validation, and the same mix in both
+
+Since 2026-12-09 every run trains and is evaluated on the split in `splits_descendant.h5`: it is the default of
+`split_file` (`DATASET.md`, "Split by final descendant").
+
+- Every entry goes to the split of the z = 0 halo its SubLink descendants end in, so a satellite that later merges
+  into another galaxy is in that galaxy's split at every snapshot. In Stage F's split (`index.h5`), such satellites
+  got a split per snapshot, because the merger-tree branch the TNG API gives them is the other galaxy's.
+- Whole halos are dealt so that validation holds 20% of every bin of host halo mass, stellar mass, central or
+  satellite, star formation, gas fraction, size, merging and snapshot. All 24 properties compared differ by at most
+  0.025 standardized mean difference. The first version kept the old halo splits and had 19.1% of training entries in
+  groups above 10¹³ Msun against 6.7% of validation's.
+- Training has 18,195 entries and validation 4,548 (8,192 star and dark-matter particles), against 18,182 and 4,561
+  in Stage F; 7,155 entries changed split.
+- `tools/split_by_descendant.py` builds the file and `tools/split_balance.py` checks the balance.
+- The commands of earlier stages in this README ran on `index.h5`'s split: add `split_file="index.h5"` to rerun them
+  as they were. Only that split validates on v3's 406 galaxies with `val_snapshots=[99]`.
+- `split_file="index.h5"` uses the store's own split instead. Stores without the file (v3) need it, and a run that
+  uses it on a store that has the file logs a warning. `PointCloudDataset` on its own reads the file whenever the
+  store has one, so scripts that build datasets directly get the same split.
+- Every run logs its split at the start and records it in its `config.json`. Evaluation (`evaluation.run_dataset`)
+  reads the same split.
+- The Stage G configs still name the file, and `tests/test_clip.py` checks that each one uses it.
+
+| run | change |
+|---|---|
+| g01 | f01 (PointNet, shared rotation, 8,192 points) with a 1,024-dimensional embedding (f01: 512), on the Stage G split |
+| g02 | g01 with independent rotations |
+| g03 | g01 at 32,768 points, repeating the particles of smaller clouds (`repeat_points`), its batch of 256 shared out over two GPUs |
+| g04 | g03 with independent rotations (as g02 is to g01) |
+| g05 | g04 with PointNet++ (f14's encoder settings) on one GPU |
+| g06 | g05 with PointNeXt (f10's encoder settings) on one GPU |
+| g07 | g05 with the learned frame (f13's frame settings) on one GPU |
+| g08 | g05 with the patch transformer, logged as `pointmae` (f12's settings, 128 patches of 256 points), its per-patch PointNet recomputed in the backward pass (`patch_checkpoint`), its batch shared out over two GPUs |
+| g09 | g05 with Vector Neurons (f04's settings, layers recomputed), its batch shared out over four GPUs |
+| g10 | g05 with f17's memory queue (64 galaxies from epoch 11, 64 more every 5 epochs, 4,864 from epoch 386) and normalized negatives, the temperature still learned |
+| g11 | g10 with the queue filled by a momentum copy of the model (`queue_momentum=0.995`) |
+| g12 | g10 with a galaxy's other snapshots kept out of its queued negatives (`queue_mask_twins`) |
+| g13 | g10 with the temperature's floor raised from 0.01 to 0.02 (`min_temperature`) |
+| g14 | g10 with the queue starting at epoch 300 (3,904 galaxies by epoch 600) |
+| g15 | g05 with SogCLR's running normalizers instead of a queue (`sogclr`, `sogclr_gamma=0.9`) |
+
+All four were submitted to trinity, in 6-hour pieces that each requeue themselves (f01 took 15.2 h on sanjose, so
+about three pieces for g01 and g02); g01 and g02 then moved to sacramento (below). g02 was submitted like g01 with
+its own name and config:
+
+```bash
+export SOURCE_DATA=/cluster/projects/ska/illustris/tng50-1.pointclouds/complete
+WORKERS=44 env -u SLURM_JOB_ID sbatch --job-name=g01_full_shared_p8192_emb1024 --nodelist=trinity \
+    --exclude=fresko,irvine --cpus-per-task=48 --mem=300G --time=06:00:00 \
+    slurm/train_clip.submit configs/clip_stage_g_g01.json
+```
+
+g03 would need about 222 GiB on one GPU: PointNet's memory grows with the points (27.7 GiB at 4,096 points, 55.4 GiB at
+8,192, batch 256, checkpointed). It shares each batch over two H200s instead, about 111 GiB each. The encoders use
+LayerNorm, not BatchNorm, so the gradient is the one a single GPU would compute. It gets 30 loader workers per GPU:
+
+```bash
+WORKERS=30 env -u SLURM_JOB_ID sbatch --job-name=g03_full_shared_p32768_emb1024 --nodelist=trinity \
+    --exclude=fresko,irvine --gres=gpu:2 --cpus-per-task=64 --mem=300G --time=06:00:00 \
+    slurm/train_clip.submit configs/clip_stage_g_g03.json
+```
+
+g04 is submitted the same way, with its own name and config.
+
+g05 fits on one H200: f14, the same encoder at 32,768 points, peaked at 53.5 GB on one. It keeps f14's 48 CPUs and
+44 loader workers (`pointnet_checkpoint` is off: it is PointNet's only), and was submitted on 2026-12-11:
+
+```bash
+WORKERS=44 env -u SLURM_JOB_ID sbatch --job-name=g05_full_pointnet2_independent_p32768_emb1024 --nodelist=trinity \
+    --exclude=fresko,irvine --gres=gpu:1 --cpus-per-task=48 --mem=300G --time=06:00:00 \
+    slurm/train_clip.submit configs/clip_stage_g_g05.json
+```
+
+g06 is g05 with PointNeXt (f10's encoder settings, which g05's config already carries). Its first stage groups
+1,024 centres from all 32,768 points, twice PointNet++'s 512, so it needs more memory: the tensors a CPU pass saves
+for the backward pass, scaled to a batch of 256, plus the first stage's distance matrix (32 GiB) come to 70 GiB, and
+the same estimate for g05 falls 9 GiB short of its measured 53.5 GB, so 70 to 90 GiB, at most about 102: one H200,
+not one H100. It gets g05's resources and was submitted on 2026-12-12:
+
+```bash
+WORKERS=44 env -u SLURM_JOB_ID sbatch --job-name=g06_full_pointnext_independent_p32768_emb1024 --nodelist=trinity \
+    --exclude=fresko,irvine --gres=gpu:1 --cpus-per-task=48 --mem=300G --time=06:00:00 \
+    slurm/train_clip.submit configs/clip_stage_g_g06.json
+```
+
+g07 is g05 with the learned frame: a small Vector Neurons network per modality picks each cloud's frame, with
+f13's settings (all points, 8/16/32 vector and 16/32/64 scalar channels, layers recomputed in the backward pass).
+Against f02, which is f13 with principal axes instead, the frame networks cost f13 11.1 GB and 17 s of computing
+per epoch at 8,192 points, so four times the points make about 98 GB: one H200. f13 scored 61.6 % against f02's 71.6 %; g07 tests
+whether four times the points steady the learned frame. It gets g05's resources and was submitted on 2026-12-12:
+
+```bash
+WORKERS=44 env -u SLURM_JOB_ID sbatch --job-name=g07_full_pointnet2_independent_learnedframe_p32768_emb1024 \
+    --nodelist=trinity --exclude=fresko,irvine --gres=gpu:1 --cpus-per-task=48 --mem=300G --time=06:00:00 \
+    slurm/train_clip.submit configs/clip_stage_g_g07.json
+```
+
+g08's first job (190973) ran out of GPU memory at its first training step on 2026-12-14: 125.4 GiB allocated and
+9.6 GiB reserved but unused, of an H200's 139.8 GiB. The patch transformer's per-patch PointNet keeps its intermediate
+results for every grouped point: 1.02 GiB per galaxy over the three modalities, so about 131 GiB for a GPU's 128
+galaxies. `patch_checkpoint=true` keeps only the grouped points and recomputes that PointNet in the backward pass, 32
+galaxies at a time (`PatchTransformerEncoder.CHUNK_POINTS`, 2^20 grouped points); the losses and gradients are the same
+(the tests compare them). Measured on a V100 with g08's model and input shapes, a training step then peaks at 15.9 GiB
+for 128 galaxies and 17.9 GiB for 256, and takes about a sixth longer (batch 16: 1.37 s instead of 1.19 s). Validation
+computes no gradients and is unchanged: 0.22 GiB per galaxy, 28.8 GiB for 128. One H200 would now hold the whole batch
+(57.5 GiB at validation), but g08 keeps the two GPUs it was submitted with. It was resubmitted that way as job 191375:
+
+```bash
+WORKERS=30 env -u SLURM_JOB_ID sbatch --job-name=g08_full_pointmae_independent_p32768_emb1024 \
+    --nodelist=trinity --exclude=fresko,irvine --gres=gpu:2 --cpus-per-task=64 --mem=300G --time=06:00:00 \
+    slurm/train_clip.submit configs/clip_stage_g_g08.json
+```
+
+g10 collapsed like f17 (job 191371, cancelled on 2026-12-14 at epoch 147): validation R@1 17.6 % at epoch 30, then
+6.3 % at 35 and 1.8 % at 40, right after its queue grew from 256 to 320 galaxies at epoch 31, the step where f17 and
+f20 broke too; its temperature reached the 0.01 floor at epoch 37. The normalized negatives softened the drop but did
+not prevent it. g11 to g14 each change one thing in g10, one fix to try each: a momentum encoder filling the queue,
+masked twins, a higher temperature floor, a late start. g15 drops the queue for SogCLR. They take g05's resources.
+
+They were submitted on 2026-12-14 to wait behind the three runs still training, so those keep their GPU slots (gpu_top
+runs at most three of our jobs at once): g11 (job 191673) and then g14 (191674) after g08, g15 (191675) and then g13
+(191676) after g06, and g12 (191677) after g07. `--dependency=afterany` waits through the requeues: on the cpu
+partition, a job that requeued itself as `slurm/train_clip.submit` does left the job waiting for it pending, which
+started only once the last piece had completed. g11, for example:
+
+```bash
+export SOURCE_DATA=/cluster/projects/ska/illustris/tng50-1.pointclouds/complete
+WORKERS=44 env -u SLURM_JOB_ID sbatch --job-name=g11_full_pointnet2_independent_p32768_emb1024_q4864_every5_normneg_mom0995 \
+    --nodelist=trinity --exclude=fresko,irvine --gres=gpu:1 --cpus-per-task=48 --mem=300G --time=06:00:00 \
+    --dependency=afterany:191375 slurm/train_clip.submit configs/clip_stage_g_g11.json
+```
+
+g01 and g02 run on sacramento instead: on 2026-12-10 they got sacramento twins, and their trinity jobs were cancelled
+while still queued. Sacramento's A100s hold 40 GB, too little for 55.4 GiB, so each run shares its batches over two of
+them: 128 galaxies per GPU, about 28 GiB each, like e19's 27.7 GiB at 4,096 points. The config stays as it is; the job
+passes `gpus=2` on the command line. It gets 22 loader workers per GPU (44 in all, as on trinity) and 271 GB of memory,
+so both runs fit beside the node's other jobs. g02 is the same with its own name and config:
+
+```bash
+export SOURCE_DATA=/cluster/projects/ska/illustris/tng50-1.pointclouds/complete
+WORKERS=22 RUN_ONCE=g01_full_shared_p8192_emb1024 env -u SLURM_JOB_ID sbatch \
+    --job-name=g01_full_shared_p8192_emb1024 --nodelist=sacramento --gres=gpu:2 --cpus-per-task=48 --mem=271G \
+    --time=06:00:00 slurm/train_clip.submit configs/clip_stage_g_g01.json gpus=2
+```
+
+A run submitted to two nodes at once (twins, as g01 and g02 were for a few hours) shares one `out_dir`, and every
+piece resumes from `latest.pt`, so only one twin may train at a time:
+- `RUN_ONCE` (in the submit script, before the data copy) ends a twin that starts while the other one runs.
+- `train_clip.py` checks too, before training (`running_twin`): a job named after its run whose twin started earlier
+  and still runs requeues itself instead of training. This covers twins submitted without `RUN_ONCE`, as the trinity
+  jobs of g01 and g02 were. A finished run cancels its pending twins (`cancel_pending_twins`).
+- SLURM's `--dependency=singleton` cannot do this (tested on SLURM 24.11): a satisfied singleton is dropped from the
+  job, and a job waits behind an earlier pending job of the same name, so a twin submitted second would never start.
+
+Pieces of one run can alternate between one H200 and two A100s: the checkpoint holds the plain model, and a step is 256
+galaxies either way (71 steps per epoch, so the learning-rate schedule lines up). Validation embeds the whole
+validation set, so its numbers do not depend on the GPU count.
 
 ## Code shared with GalaxyCLIP-2D
 
