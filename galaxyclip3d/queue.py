@@ -151,3 +151,62 @@ class GalaxyQueue:
             v = self.valid[:n, i]
             out[m] = (self.emb[i, :n][v], self.ids[:n][v], self.lineage[:n][v])
         return out
+
+
+class SogCLRState:
+    """SogCLR's running normalizers (Yuan et al. 2022, "Small batch does not harm performance"; train_clip's `sogclr`):
+    for every training galaxy and loss direction ("stars->dm", "dm->stars", ...), a moving average u of the batch
+    estimate g^ = mean over the batch's negatives j of exp((s_ij - s_ii) / temperature), held as log u (NaN until the
+    galaxy is first seen). multimodal.sogclr_info_nce_loss reads and updates it, train_clip checkpoints it.
+
+    * Galaxies are found by their ids (train_clip.galaxy_ids, one per galaxy and snapshot); each new one gets a row.
+    * `gamma` weighs each new estimate: u <- (1 - gamma) u + gamma g^ (a galaxy's first estimate is taken whole).
+    * `n_negatives` is |S|, the negatives each galaxy has in the global loss (the training galaxies but itself): the
+      positive's weight against them is 1 / |S| (in the batch's own InfoNCE it is 1 / (batch - 1)).
+
+    Unlike the queue, no old embedding is ever used: only these scalars, one per galaxy and direction.
+    """
+
+    def __init__(self, gamma: float, n_negatives: int):
+        if not 0.0 < gamma <= 1.0:
+            raise ValueError(f"gamma must be in (0, 1], got {gamma}")
+        if n_negatives < 1:
+            raise ValueError(f"n_negatives must be at least 1, got {n_negatives}")
+        self.gamma, self.n_negatives = float(gamma), int(n_negatives)
+        self.row_of: dict[int, int] = {}                 # galaxy id -> row
+        self.log_u: dict[str, torch.Tensor] = {}         # direction -> (rows,) float32 log u, NaN = not seen yet
+
+    def rows(self, ids: torch.Tensor) -> torch.Tensor:
+        """The rows of these galaxy ids, giving the next free row to each id seen for the first time."""
+        out = [self.row_of.setdefault(int(i), len(self.row_of)) for i in ids.tolist()]
+        return torch.tensor(out, dtype=torch.long, device=ids.device)
+
+    @torch.no_grad()
+    def get(self, key: str, rows: torch.Tensor) -> torch.Tensor:
+        """log u of these rows for direction `key` (NaN where never set)."""
+        u = self.log_u.get(key)
+        if u is None or len(u) < len(self.row_of):
+            grown = torch.full((max(len(self.row_of), 2 * (0 if u is None else len(u)), 1024),), float("nan"),
+                               device=rows.device)
+            if u is not None:
+                grown[:len(u)] = u
+            self.log_u[key] = u = grown
+        return u[rows]
+
+    @torch.no_grad()
+    def put(self, key: str, rows: torch.Tensor, log_u: torch.Tensor) -> None:
+        self.get(key, rows)                              # make sure the rows exist
+        self.log_u[key][rows] = log_u.detach().float()
+
+    def state_dict(self) -> dict:
+        n = len(self.row_of)
+        ids = torch.empty(n, dtype=torch.long)
+        for i, r in self.row_of.items():
+            ids[r] = i
+        return {"gamma": self.gamma, "n_negatives": self.n_negatives, "ids": ids,
+                "log_u": {k: v[:n].detach().cpu() for k, v in self.log_u.items()}}
+
+    def load_state_dict(self, sd: dict, device=None) -> None:
+        """Restore the rows and averages (gamma and n_negatives stay this object's, i.e. the run's config)."""
+        self.row_of = {int(i): r for r, i in enumerate(sd["ids"].tolist())}
+        self.log_u = {k: v.to(device) for k, v in sd["log_u"].items()}

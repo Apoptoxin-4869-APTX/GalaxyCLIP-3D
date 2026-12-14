@@ -6,6 +6,14 @@ pointclouds/sampling.py), a mask of which modalities are present, and the galaxy
 subhalo, its z = 0 descendant) for pairing with the 2D maps or across snapshots. Training clouds are drawn fresh every
 time; validation and test clouds come from each snapshot's frozen file, so evaluation is the same every run. Splits are
 shared across snapshots (pointclouds/lineage.py): a galaxy's versions at different snapshots are always in one split.
+Except for satellites that later merge into another galaxy: their merger-tree branch is the other galaxy's, so they
+got a split per snapshot. `split_file` reads the split from another file instead of index.h5, matched on (snapshot,
+subhalo) and relative to the store: "splits_descendant.h5" (complete, tools/split_by_descendant.py) puts every entry
+in the split of its final descendant's z = 0 halo, so no galaxy is in training at one snapshot and in validation at
+another, with whole halos dealt so that both sets hold the same mix of galaxies (DATASET.md, Split by final
+descendant). It is the default wherever the store has it: PointCloudDataset reads it unless split_file names another
+file (split_file="index.h5" gives the store's own split), and every training run and evaluation asks for it by name
+(train_clip.TrainConfig.split_file).
 
 Orientation (`rotation`): by default every modality gets its own random rotation, and with `mirror` a reflection half
 of the time, so the four clouds cannot be matched by which way the galaxy points (pointclouds/sampling.py, orient).
@@ -100,6 +108,40 @@ def galaxy_masks(index: dict[str, np.ndarray], cfg: Config, radius) -> tuple[np.
 
 
 DM_APERTURES = ("stellar", "vmax")
+SPLIT_KEY = 10 ** 10                    # (snapshot, subhalo) -> snapshot * SPLIT_KEY + subhalo
+DEFAULT_SPLIT_FILE = "splits_descendant.h5"     # read by default when the store has it (tools/split_by_descendant.py)
+OWN_SPLIT = "index.h5"                          # split_file naming the store's own split column
+
+
+def split_column(index: dict[str, np.ndarray], path: str | Path, has_test: bool = True) -> np.ndarray:
+    """The split code of every index.h5 entry (index order) from a split file: a table "galaxies" with snapshot,
+    subhalo and split, such as complete/splits_descendant.h5 (tools/split_by_descendant.py, Stage G). Matched on
+    (snapshot, subhalo); every entry must be in the file, once."""
+    path = Path(path)
+    if not path.exists():
+        raise FileNotFoundError(f"split file {path} does not exist: tools/split_by_descendant.py writes "
+                                f'splits_descendant.h5, and split_file="index.h5" uses the store\'s own split')
+    t = read_table(path)
+    if not {"snapshot", "subhalo", "split"} <= set(t):
+        raise ValueError(f"split file {path} needs the columns snapshot, subhalo and split, has {sorted(t)}")
+    have = t["snapshot"].astype(np.int64) * SPLIT_KEY + t["subhalo"].astype(np.int64)
+    want = index["snapshot"].astype(np.int64) * SPLIT_KEY + index["subhalo"].astype(np.int64)
+    order = np.argsort(have, kind="stable")
+    sk = have[order]
+    if len(sk) > 1 and (sk[1:] == sk[:-1]).any():
+        raise ValueError(f"split file {path} lists an entry twice")
+    pos = np.minimum(np.searchsorted(sk, want), max(len(sk) - 1, 0))
+    found = (sk[pos] == want) if len(sk) else np.zeros(len(want), bool)
+    if not found.all():
+        miss = np.flatnonzero(~found)
+        raise ValueError(f"split file {path} lacks {len(miss):,} of the {len(want):,} entries of index.h5 (first: "
+                         f"snapshot {int(index['snapshot'][miss[0]])}, subhalo {int(index['subhalo'][miss[0]])})")
+    split = t["split"][order[pos]].astype(index["split"].dtype)
+    codes = range(len(SPLITS)) if has_test else range(SPLITS.index("test"))
+    if not np.isin(split, list(codes)).all():
+        raise ValueError(f"split file {path} has split codes {sorted(set(split.tolist()) - set(codes))} beyond "
+                         f"{[SPLITS[c] for c in codes]}")
+    return split
 
 
 def dm_vmax_radius(root: Path, index: dict[str, np.ndarray], cfg: Config) -> np.ndarray:
@@ -129,15 +171,18 @@ class PointCloudDataset(torch.utils.data.Dataset):
                  draw_seed: int | None = None, dm_aperture: str = "stellar", rvmax_subset: bool = False,
                  min_particles: int | None = None, modalities=None, size_input: bool = False,
                  positions: str | None = None, velocities: str | None = None, stats: dict | None = None,
-                 position_unit_kpc: float = 1.0, velocity_unit_kms: float = 1.0, repeat_points: bool = False):
+                 position_unit_kpc: float = 1.0, velocity_unit_kms: float = 1.0, repeat_points: bool = False,
+                 split_file: str | Path | None = None):
         self.root = Path(root)
         self.cfg = Config.load(self.root / "config.json")
+        if not split_file:                      # default: the store's split file when it has one, else index.h5's
+            split_file = DEFAULT_SPLIT_FILE if (self.root / DEFAULT_SPLIT_FILE).exists() else OWN_SPLIT
         self._settings = dict(radius=radius, snapshots=snapshots, gas_required=gas_required, rotation=rotation,
                               mirror=mirror, budget=budget, common_radii=common_radii, dm_aperture=dm_aperture,
                               rvmax_subset=rvmax_subset, min_particles=min_particles, modalities=modalities,
                               size_input=size_input, positions=positions, velocities=velocities,
                               position_unit_kpc=position_unit_kpc, velocity_unit_kms=velocity_unit_kms,
-                              repeat_points=repeat_points)
+                              repeat_points=repeat_points, split_file=split_file)
         if split not in SPLITS:
             raise ValueError(f"split must be one of {SPLITS}, got {split!r}")
         if split == "test" and not self.cfg.has_test:
@@ -200,6 +245,10 @@ class PointCloudDataset(torch.utils.data.Dataset):
         if gas_required and "gas" not in self.modalities:
             raise ValueError("gas_required needs the gas modality")
         self.index = read_table(self.root / "index.h5")
+        self.split_file = None
+        if str(split_file) != OWN_SPLIT:                    # a split file (Stage G), relative paths in the store
+            self.split_file = Path(split_file) if Path(split_file).is_absolute() else self.root / split_file
+            self.index["split"] = split_column(self.index, self.split_file, self.cfg.has_test)
         self.snapshots = sorted({int(s) for s in self.index["snapshot"]}) if snapshots is None else \
             sorted(int(s) for s in snapshots)
         absent = set(self.snapshots) - {int(s) for s in self.index["snapshot"]}

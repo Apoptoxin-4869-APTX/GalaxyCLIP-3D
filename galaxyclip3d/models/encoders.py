@@ -7,12 +7,18 @@ all-zero cloud, which must not leak into statistics shared across the batch.
   baseline that sees each point alone, so it cannot use local structure. `checkpoint` recomputes each layer in the
   backward pass instead of storing its intermediate results: the same output and gradients in much less GPU memory
   (Stage E at batch 256: 27.7 instead of 58.7 GiB), for a training step about a quarter longer.
-- PatchTransformerEncoder: the Point-MAE / Point-BERT design (Pang et al. 2022, Yu et al. 2022). Farthest-point
+- PatchTransformerEncoder (encoder "patch", or "pointmae": the same network under the name its runs are logged
+  with): the Point-MAE / Point-BERT design (Pang et al. 2022, Yu et al. 2022), trained here from scratch, without
+  their masked pretraining. Farthest-point
   sampling picks `patches` centres, each centre takes its `patch_size` nearest points, a small PointNet turns each
   patch (positions relative to its centre, plus the other values) into a token, a transformer mixes the tokens with
   a learned embedding of the centre positions, and a class token plus the mean token give the output. With
   `centres="radial"` the centres are picked in radially equalised coordinates (radial_equalise), so they follow the
   points' density: plain farthest-point sampling puts only about 2% of 128 centres in the inner half of a star cloud.
+  The per-patch PointNet holds most of the memory: g08's share of a batch on each of its 2 GPUs, 128 galaxies x 128
+  patches x 256 points per modality, did not fit an H200 (140 GiB). `checkpoint` recomputes
+  it in the backward pass, a chunk of galaxies at a time (CHUNK_POINTS grouped points), instead of storing its
+  intermediate results: patches are independent, so the output and gradients are the same.
 - PointNet2Encoder: PointNet++ (Qi et al. 2017), for local structure without a transformer. Set-abstraction levels
   each pick centres (radially equalised farthest-point sampling by default), group every centre with its k nearest
   points and summarise each group with a small PointNet; a PointNet over the last level's centres gives the output.
@@ -143,12 +149,16 @@ def gather_points(x: torch.Tensor, idx: torch.Tensor) -> torch.Tensor:
 
 
 class PatchTransformerEncoder(nn.Module):
+    CHUNK_POINTS = 2 ** 20          # with checkpoint: grouped points recomputed at once (g08: 32 galaxies of 32,768)
+
     def __init__(self, in_dim: int, width: int = 384, depth: int = 6, heads: int = 6, patches: int = 128,
-                 patch_size: int = 32, dropout: float = 0.0, out_dim: int = 512, centres: str = "fps"):
+                 patch_size: int = 32, dropout: float = 0.0, out_dim: int = 512, centres: str = "fps",
+                 checkpoint: bool = False):
         super().__init__()
         if centres not in ("fps", "radial"):
             raise ValueError(f"centres must be fps or radial, got {centres!r}")
         self.patches, self.patch_size, self.centres = patches, patch_size, centres
+        self.checkpoint = checkpoint     # recompute the per-patch PointNet in the backward pass instead of storing it
         self.local1 = mlp([in_dim, 128, 256])
         self.local2 = mlp([512, 512, width], final_act=False)
         self.pos = nn.Sequential(nn.Linear(3, 128), nn.GELU(), nn.Linear(128, width))
@@ -174,9 +184,20 @@ class PatchTransformerEncoder(nn.Module):
             near = torch.cdist(centres.float(), xyz.float()).topk(k, dim=-1, largest=False).indices   # (B, G, k)
         group = gather_points(x, near)                                                 # (B, G, k, F)
         group = torch.cat([group[..., :3] - centres[:, :, None, :], group[..., 3:]], dim=-1)
+        if self.checkpoint and torch.is_grad_enabled():
+            # only `group` is kept; the backward pass recomputes one chunk of galaxies at a time
+            per_chunk = max(1, self.CHUNK_POINTS // (group.shape[1] * group.shape[2]))
+            tok = torch.cat([torch.utils.checkpoint.checkpoint(self.patch_tokens, part, use_reentrant=False)
+                             for part in group.split(per_chunk)], dim=0)
+        else:
+            tok = self.patch_tokens(group)
+        return tok, centres
+
+    def patch_tokens(self, group: torch.Tensor) -> torch.Tensor:
+        """The per-patch PointNet: (B, G, k, F) grouped points -> (B, G, width) tokens."""
         f = self.local1(group)                                                         # (B, G, k, 256)
         f = torch.cat([f, f.max(dim=2, keepdim=True).values.expand_as(f)], dim=-1)    # (B, G, k, 512)
-        return self.local2(f).max(dim=2).values, centres
+        return self.local2(f).max(dim=2).values
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         tok, centres = self.tokens(x)
@@ -423,10 +444,11 @@ def make_encoder(kind: str, in_dim: int, out_dim: int, **kw) -> nn.Module:
     if kind == "pointnet":
         return PointNetEncoder(in_dim, kw.get("pointnet_widths", (64, 128, 256, 512)), out_dim, kw.get("dropout", 0.0),
                                checkpoint=kw.get("pointnet_checkpoint", False))
-    if kind == "patch":
+    if kind in ("patch", "pointmae"):                    # two names, one network: the Point-MAE backbone
         return PatchTransformerEncoder(in_dim, kw.get("width", 384), kw.get("depth", 6), kw.get("heads", 6),
                                        kw.get("patches", 128), kw.get("patch_size", 32), kw.get("dropout", 0.0),
-                                       out_dim, kw.get("patch_centres", "fps"))
+                                       out_dim, kw.get("patch_centres", "fps"),
+                                       checkpoint=kw.get("patch_checkpoint", False))
     if kind == "pointnet2":
         return PointNet2Encoder(in_dim, out_dim, kw.get("sa_centres", (512, 128)), kw.get("sa_neighbours", (32, 32)),
                                 kw.get("sa_widths", ((64, 64, 128), (128, 128, 256))),
@@ -441,4 +463,5 @@ def make_encoder(kind: str, in_dim: int, out_dim: int, **kw) -> nn.Module:
         return VNPointNetEncoder(in_dim, kw.get("vectors", 2), kw.get("vn_widths", (32, 64, 128, 256)),
                                  kw.get("vn_scalar_widths", (64, 128, 256, 512)), out_dim, kw.get("dropout", 0.0),
                                  checkpoint=kw.get("vn_checkpoint", False))
-    raise ValueError(f"unknown encoder {kind!r} (pointnet, patch, pointnet2, pointnext or vn_pointnet)")
+    raise ValueError(f"unknown encoder {kind!r} (pointnet, patch or pointmae, pointnet2, pointnext or "
+                     "vn_pointnet)")

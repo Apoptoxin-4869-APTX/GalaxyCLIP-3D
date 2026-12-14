@@ -19,7 +19,7 @@ import torch
 
 from .dataset import PointCloudDataset
 from .multimodal import MODALITIES, masked_recall
-from .train_clip import TrainConfig, build_model
+from .train_clip import TrainConfig, build_model, split_source
 from .utils import load_checkpoint
 
 ITEM_KEYS = ("mask", "subhalo", "snapshot", "mstar")      # per-galaxy values kept next to the embeddings
@@ -61,7 +61,7 @@ def run_dataset(cfg: TrainConfig, split: str, rotation: str | None = None, draw_
                              modalities=cfg.modalities if modalities is None else modalities, size_input=cfg.size_input,
                              positions=cfg.positions, velocities=cfg.velocities, stats=stats,
                              position_unit_kpc=cfg.position_unit_kpc, velocity_unit_kms=cfg.velocity_unit_kms,
-                             repeat_points=cfg.repeat_points)
+                             repeat_points=cfg.repeat_points, split_file=split_source(cfg))
 
 
 def spread(n: int, limit: int) -> list[int]:

@@ -137,6 +137,16 @@ for kind, extra in (("pointnet", {}), ("patch", {}), ("patch", {"patch_centres":
     assert all(out[m].shape == (3, 64) and torch.allclose(out[m].norm(dim=1), torch.ones(3)) for m in MODALITIES)
     assert all(torch.allclose(out[m], out2[m], atol=1e-5) for m in MODALITIES), f"{kind}: point order matters"
     assert torch.isfinite(out["gas"]).all(), "an all-zero (masked) cloud must not give NaN"
+# "pointmae" is a second name for the patch encoder (the Point-MAE backbone), so runs can be logged under it
+pm_kw = dict(embed_dim=32, encoder_dim=32, width=32, depth=1, heads=2, patches=8, patch_size=8)
+torch.manual_seed(0)
+pm_patch = MultiModalCLIP(DIMS, "patch", **pm_kw)
+torch.manual_seed(0)
+pm_mae = MultiModalCLIP(DIMS, "pointmae", **pm_kw)
+x_pm = {m: torch.randn(2, 64, d) for m, d in DIMS.items()}
+assert type(pm_mae.encoders["stars"]).__name__ == "PatchTransformerEncoder"
+assert all(torch.equal(pm_patch(x_pm)[m], pm_mae(x_pm)[m]) for m in MODALITIES), "pointmae = patch, same network"
+assert train_clip.TrainConfig(encoder="pointmae").encoder == "pointmae", "the config accepts the name"
 idx = farthest_point_sample(torch.randn(2, 100, 3), 10)
 assert idx.shape == (2, 10) and all(len(set(i.tolist())) == 10 for i in idx)
 from galaxyclip3d.models.encoders import PointNet2Encoder                             # noqa: E402
@@ -554,6 +564,54 @@ for shared in (False, True):                       # pointnet_checkpoint: layers
     assert all(torch.equal(e_plain[m], e_redo[m]) for m in MODALITIES), f"shared={shared}: the same embeddings"
 print("PASS PointNet checkpointing: recomputing the layers in the backward pass gives the same loss, gradients and "
       "embeddings and the same weights, with one encoder per modality and with a shared one")
+
+# patch_checkpoint: the patch encoder's per-patch PointNet recomputed in the backward pass, a chunk of galaxies at a time
+PATCH_KW = dict(embed_dim=16, encoder_dim=16, width=16, depth=1, heads=2, patches=16, patch_size=16)
+
+
+def saved_bytes(model):
+    """The loss, and the bytes autograd keeps for the backward pass (a checkpoint keeps only its inputs)."""
+    kept = [0]
+
+    def pack(t):
+        kept[0] += t.numel() * t.element_size()
+        return t
+
+    with torch.autograd.graph.saved_tensors_hooks(pack, lambda t: t):
+        loss_p, _ = masked_all_pairs_loss(model(xb), mk, model.temperature())
+    return loss_p, kept[0]
+
+
+torch.manual_seed(6)
+plain = MultiModalCLIP(DIMS, "pointmae", **PATCH_KW).train()
+plain_loss, plain_kept = saved_bytes(plain)
+plain_loss.backward()
+for chunk in (2 ** 20, 256):                     # one chunk, or one galaxy per chunk (16 patches x 16 points)
+    redo = MultiModalCLIP(DIMS, "pointmae", **PATCH_KW, patch_checkpoint=True).train()
+    redo.load_state_dict(plain.state_dict())                            # the option changes no weights
+    for enc in redo.encoders.values():
+        enc.CHUNK_POINTS = chunk
+    assert all(e.checkpoint for e in redo.encoders.values()) and not any(e.checkpoint for e in plain.encoders.values())
+    redo_loss, redo_kept = saved_bytes(redo)
+    redo_loss.backward()
+    assert torch.allclose(plain_loss, redo_loss, rtol=1e-6, atol=0), f"chunk {chunk}: the same loss"
+    assert all(torch.allclose(a.grad, b.grad, rtol=1e-5, atol=1e-7) for a, b in zip(plain.parameters(),
+                                                                                  redo.parameters())
+               if a.grad is not None), f"chunk {chunk}: the same gradients"
+    assert redo_kept < 0.1 * plain_kept, f"chunk {chunk}: keeps {redo_kept:,} bytes, without recomputing {plain_kept:,}"
+with torch.no_grad():
+    e_plain, e_redo = plain.eval()(xb), redo.eval()(xb)
+assert all(torch.equal(e_plain[m], e_redo[m]) for m in MODALITIES), "the same embeddings"
+assert train_clip.TrainConfig.from_file(None, ['encoder="pointmae"', "patch_checkpoint=true"]).patch_checkpoint
+for bad_enc in ("pointnet", "pointnet2"):
+    try:
+        train_clip.TrainConfig.from_file(None, [f'encoder="{bad_enc}"', "patch_checkpoint=true"])
+        raise AssertionError(f"patch_checkpoint with {bad_enc} should be refused")
+    except SystemExit:
+        pass
+print(f"PASS patch checkpointing: recomputing the per-patch PointNet in the backward pass, in one chunk or one "
+      f"galaxy at a time, gives the same loss, gradients and embeddings and keeps {redo_kept / plain_kept:.1%} of "
+      f"the bytes for the backward pass; it is refused for other encoders")
 
 
 # ---------------------------------------------------------------- a short training run on synthetic galaxies
@@ -1052,6 +1110,43 @@ learned = queued_info_nce_loss(za, zb, log_t.exp(), (za, gid, gid), (zb, gid, gi
 learned.backward()
 assert torch.allclose(learned, own_masked, atol=1e-6) and torch.isfinite(log_t.grad), \
     "with its own copy queued and a learned temperature, the temperature's gradient stays finite (f16's NaN)"
+# normalized negatives (queue_normalize_negatives, g10): every negative of a row counts n_batch / n_valid of that row
+plain_b = info_nce_loss(za, zb, 0.1)
+copies = queued_info_nce_loss(za, zb, 0.1, (za, gid, gid), (zb, gid, gid), gid, gid, normalize=True)
+assert torch.allclose(copies, plain_b, atol=1e-5) and own_masked > copies + 1e-3, \
+    "normalized, a queue repeating the batch's other partners scores exactly the batch's own loss (summed: more)"
+none_q = (torch.zeros(0, qd), torch.zeros(0, dtype=torch.long), torch.zeros(0, dtype=torch.long))
+assert torch.equal(queued_info_nce_loss(za, zb, 0.1, none_q, none_q, gid, gid, normalize=True),
+                   queued_info_nce_loss(za, zb, 0.1, none_q, none_q, gid, gid)), "without queued rows nothing changes"
+flat, kq = torch.nn.functional.normalize(torch.ones(nb, qd), dim=1), 13      # a model that cannot tell galaxies apart
+flat_q = (flat[:1].expand(kq, qd), torch.cat([gid[:1], torch.arange(100, 99 + kq)]), torch.full((kq,), -1))
+guess = queued_info_nce_loss(flat, flat, 0.1, flat_q, flat_q, gid, gid, normalize=True)
+summed = queued_info_nce_loss(flat, flat, 0.1, flat_q, flat_q, gid, gid)
+assert abs(float(guess) - np.log(nb)) < 1e-5 and \
+    abs(float(summed) - (np.log(nb + kq - 1) + (nb - 1) * np.log(nb + kq)) / nb) < 1e-5, \
+    "guessing scores ln(batch) normalized at any queue size, ln(batch + valid queued) summed (galaxy 0's copy masked)"
+oq = {m: torch.nn.functional.normalize(torch.randn(6, qd), dim=1) for m in ("a", "b")}
+oq_ids, oq_lin = torch.tensor([0, 1, 100, 101, 102, 103]), torch.tensor([0, 1, 2, 50, 51, -1])
+blocked = (gid[:, None] == oq_ids[None, :]) | ((gid[:, None] == oq_lin[None, :]) & (gid[:, None] >= 0))
+log_w = float(np.log(nb - 1)) - ((nb - 1) + (~blocked).sum(1, keepdim=True)).float().log()   # 12 or 13 negatives
+
+
+def weighted(z, partners, qz):
+    """The definition: ln w added to every negative logit, batch and queued, the positive's left alone."""
+    batch = z @ partners.t() / 0.1 + log_w * (1 - torch.eye(nb))
+    return ce(torch.cat([batch, (z @ qz.t() / 0.1 + log_w).masked_fill(blocked, float("-inf"))], 1), lab)
+
+
+got = queued_info_nce_loss(za, zb, 0.1, (oq["a"], oq_ids, oq_lin), (oq["b"], oq_ids, oq_lin), gid, gid,
+                           mask_twins=True, normalize=True)
+assert torch.allclose(got, 0.5 * (weighted(za, zb, oq["b"]) + weighted(zb, za, oq["a"])), atol=1e-5), \
+    "each row's weight counts its own valid negatives (own copies and, with mask_twins, twins left out)"
+log_t = torch.tensor(0.1).log().requires_grad_(True)
+learned = queued_info_nce_loss(za, zb, log_t.exp(), (za, gid, gid), (zb, gid, gid), gid, gid, mask_twins=True,
+                               normalize=True)
+learned.backward()
+assert torch.allclose(learned, plain_b, atol=1e-5) and torch.isfinite(log_t.grad), \
+    "normalized, a learned temperature keeps finite gradients with own copies queued"
 
 
 class SyntheticIds(Synthetic):
@@ -1077,6 +1172,13 @@ train_clip.main(["--set", *common, "epochs=2", f"out_dir=\"{tmp / 'noq'}\""])
 train_clip.main(["--set", *common, "epochs=2", "queue_size=16", "queue_start_epoch=3", f"out_dir=\"{tmp / 'lateq'}\""])
 assert json.loads((tmp / "noq" / "history.json").read_text())["train_loss"] == \
     json.loads((tmp / "lateq" / "history.json").read_text())["train_loss"], "before its first epoch the queue is idle"
+for name, extra in (("qsum", []), ("qnorm", ["queue_normalize_negatives=true"])):    # frozen data: repeatable runs
+    train_clip.main(["--set", *common, "epochs=3", *qrun, *extra, f"out_dir=\"{tmp / name}\""])
+qs, qn = (json.loads((tmp / name / "history.json").read_text()) for name in ("qsum", "qnorm"))
+assert qs["queue"] == qn["queue"] == [0, 16, 32] and all(np.isfinite(qn["train_loss"])) and \
+    qn["train_loss"][0] == qs["train_loss"][0] and qn["train_loss"][1] < qs["train_loss"][1] - 0.1, \
+    "a normalized run ramps the queue like the summed one, equals it before the queue starts and scores less after " \
+    f"(summed {qs['train_loss']}, normalized {qn['train_loss']})"
 loss_before = train_clip.masked_all_pairs_loss
 calls = [0]
 
@@ -1100,7 +1202,7 @@ assert len(nh["train_loss"]) == 2 and np.isfinite(nh["train_loss"][0]) and not n
 assert load_checkpoint(tmp / "nan" / "best.pt")["epoch"] == 1, "best.pt keeps the last finite epoch"
 train_clip.build_datasets = build_before
 for bad in (["queue_size=16", "gpus=2"], ["queue_size=16", 'control="shuffle_pairs"'], ["queue_start_epoch=0"],
-            ["queue_size=-1"], ["queue_ramp_every=0"]):
+            ["queue_size=-1"], ["queue_ramp_every=0"], ["queue_normalize_negatives=true"]):
     try:
         train_clip.TrainConfig.from_file(None, bad)
         raise AssertionError(f"{bad} should be refused")
@@ -1111,6 +1213,346 @@ print("PASS memory queue: f16's schedule (64 more per epoch from epoch 11 to 20 
       "newest galaxies with their modalities and ids through growing and shrinking, queued rows are extra logit "
       "columns, a galaxy's own copy (and with mask_twins its twins) is never its negative, runs ramp the queue and "
       "refill it on resume, it is idle before its first epoch, a learned temperature keeps finite gradients with own "
-      "copies queued, a run whose loss turns NaN stops, and it is refused with several GPUs or a control")
+      "copies queued, a run whose loss turns NaN stops, and it is refused with several GPUs or a control; normalized "
+      "negatives (queue_normalize_negatives) score exactly the batch's own loss with a queue of its partners' copies, "
+      "ln(batch) for a model that guesses at any queue size, weigh each row by its own valid negatives, keep a learned "
+      "temperature finite, train like the summed queue until it starts, and are refused without a queue")
+# momentum queue (queue_momentum, g11), temperature floor (min_temperature, g13) and SogCLR (sogclr, g15)
+import math                                                                              # noqa: E402
+from galaxyclip3d.multimodal import sogclr_info_nce_loss                                 # noqa: E402
+from galaxyclip3d.queue import SogCLRState                                              # noqa: E402
+
+floor = MultiModalCLIP(DIMS, "pointnet", embed_dim=8, encoder_dim=8, learn_temperature=True, pointnet_widths=(8,),
+                       min_temperature=0.02)
+usual = MultiModalCLIP(DIMS, "pointnet", embed_dim=8, encoder_dim=8, learn_temperature=True, pointnet_widths=(8,))
+with torch.no_grad():
+    floor.logit_scale.fill_(math.log(1000.0))
+    usual.logit_scale.fill_(math.log(1000.0))
+assert abs(float(floor.temperature().detach()) - 0.02) < 1e-7 and abs(float(usual.temperature().detach()) - 0.01) < 1e-7, \
+    "min_temperature floors the learned temperature; the default floor stays CLIP's 0.01"
+assert train_clip.build_model(train_clip.TrainConfig.from_file(None, ["min_temperature=0.06", *common[:3]])) \
+    .max_logit_scale == math.log(1 / 0.06), "the config's floor reaches the model"
+train_clip.build_datasets = lambda cfg, stats=None: (SyntheticIds(96, 1, True), SyntheticIds(40, 2, True))
+pushes, live = [], []
+push_before, loss_before2 = train_clip.GalaxyQueue.push, train_clip.masked_all_pairs_loss
+
+
+def recording_push(self, emb, mask, ids, lineage):
+    pushes.append({m: v.detach().clone() for m, v in emb.items()})
+    return push_before(self, emb, mask, ids, lineage)
+
+
+def recording_loss(emb, *args, **kwargs):
+    if "lineage" in kwargs:                      # the queue's loss call: the live embeddings of the step
+        live.append({m: v.detach().clone() for m, v in emb.items()})
+    return loss_before2(emb, *args, **kwargs)
+
+
+train_clip.GalaxyQueue.push, train_clip.masked_all_pairs_loss = recording_push, recording_loss
+try:
+    gaps = {}
+    for name, extra in (("qplain", []), ("qmom", ["queue_momentum=0.5"])):
+        pushes.clear()
+        live.clear()
+        train_clip.main(["--set", *common, "epochs=3", *qrun, *extra, f"out_dir=\"{tmp / name}\""])
+        assert len(pushes) == len(live) == 12, (len(pushes), len(live))      # 6 steps in each of epochs 2 and 3
+        gaps[name] = [max(float((p[m] - q[m]).abs().max()) for m in p) for p, q in zip(pushes, live)]
+finally:
+    train_clip.GalaxyQueue.push, train_clip.masked_all_pairs_loss = push_before, loss_before2
+mh = json.loads((tmp / "qmom" / "history.json").read_text())
+assert max(gaps["qplain"]) == 0.0 and min(gaps["qmom"]) > 1e-4 and np.isnan(mh["momentum_cosine"][0]) and \
+    all(0.0 < c <= 1.0 + 1e-6 for c in mh["momentum_cosine"][1:]) and all(np.isfinite(mh["train_loss"])), \
+    f"the queue holds the live embeddings, or with queue_momentum the copy's ({gaps}, {mh['momentum_cosine']})"
+ck = load_checkpoint(tmp / "qmom" / "latest.pt")
+loaded = []
+ema_load_before = train_clip.ModelEMA.load_state_dict
+train_clip.ModelEMA.load_state_dict = lambda self, sd: loaded.append(sd) or ema_load_before(self, sd)
+try:
+    train_clip.main(["--set", *common, "epochs=4", *qrun, "queue_momentum=0.5", f"out_dir=\"{tmp / 'qmom'}\""])
+finally:
+    train_clip.ModelEMA.load_state_dict = ema_load_before
+assert ck.get("queue_momentum") is not None and len(loaded) == 1 and \
+    all(torch.equal(loaded[0][k], ck["queue_momentum"][k]) for k in ck["queue_momentum"]), \
+    "the momentum copy is checkpointed and restored on resume"
+# SogCLR: the batch's InfoNCE value, the global loss's gradient through per-galaxy running averages
+torch.manual_seed(5)
+n_s = 12
+za_s = torch.nn.functional.normalize(torch.randn(n_s, 8), dim=-1)
+zb_s = torch.nn.functional.normalize(torch.randn(n_s, 8), dim=-1)
+ids_s = torch.arange(100, 100 + n_s)
+
+
+def sog_grads(fn, za, zb, t):
+    za, zb, t = za.clone().requires_grad_(), zb.clone().requires_grad_(), torch.tensor(t).requires_grad_()
+    v = fn(za, zb, t)
+    v.backward()
+    return float(v.detach()), za.grad, zb.grad, t.grad
+
+
+st = SogCLRState(1.0, n_s - 1)
+same = sog_grads(lambda a, b, t: sogclr_info_nce_loss(a, b, t, st, st.rows(ids_s), ("stars", "dm")), za_s, zb_s, 0.05)
+ref = sog_grads(lambda a, b, t: info_nce_loss(a, b, t), za_s, zb_s, 0.05)
+assert abs(same[0] - ref[0]) < 1e-5 and all(torch.allclose(x, y, rtol=1e-4, atol=1e-5) for x, y in zip(same[1:], ref[1:])), \
+    "with gamma 1 and |S| = batch - 1, SogCLR's value and gradient are the plain InfoNCE's"
+
+
+def log_ghat(a, b, t):
+    lg = a @ b.T / t
+    off = (lg - lg.diagonal()[:, None]).masked_fill(torch.eye(len(a), dtype=torch.bool), float("-inf"))
+    return torch.logsumexp(off, 1) - math.log(len(a) - 1)
+
+
+st = SogCLRState(0.5, 1000)
+rows_s = st.rows(ids_s)
+sogclr_info_nce_loss(za_s, zb_s, 0.05, st, rows_s, ("stars", "dm"))
+u_first = st.get("stars->dm", rows_s).clone()
+za_2 = torch.nn.functional.normalize(za_s + 0.3 * torch.randn(n_s, 8), dim=-1)
+got = sog_grads(lambda a, b, t: sogclr_info_nce_loss(a, b, t, st, rows_s, ("stars", "dm")), za_2, zb_s, 0.05)
+assert torch.allclose(u_first, log_ghat(za_s, zb_s, 0.05), atol=1e-6) and torch.allclose(
+    st.get("stars->dm", rows_s), torch.logaddexp(u_first + math.log(0.5), log_ghat(za_2, zb_s, 0.05) + math.log(0.5)),
+    atol=1e-6), "a first visit is taken whole, later ones mix in with weight gamma"
+u_ab, u_ba = st.get("stars->dm", rows_s).exp(), st.get("dm->stars", rows_s).exp()
+want = sog_grads(lambda a, b, t: 0.5 * ((log_ghat(a, b, t).exp() / (1e-3 + u_ab)).mean()
+                                        + (log_ghat(b, a, t).exp() / (1e-3 + u_ba)).mean()), za_2, zb_s, 0.05)
+assert all(torch.allclose(x, y, rtol=1e-4, atol=1e-6) for x, y in zip(got[1:], want[1:])), \
+    "the gradient is grad g^ / (1/|S| + u), u updated with this batch first"
+st = SogCLRState(0.9, 18000)
+hot = sog_grads(lambda a, b, t: sogclr_info_nce_loss(a, b, t, st, st.rows(ids_s), ("stars", "dm")), za_s, zb_s, 0.01)
+assert np.isfinite(hot[0]) and all(bool(torch.isfinite(g).all()) for g in hot[1:]), "finite at the 0.01 floor"
+emb_s = {m: torch.nn.functional.normalize(torch.randn(10, 8), dim=-1) for m in MODALITIES}
+mask_s = torch.ones(10, len(MODALITIES), dtype=torch.bool)
+mask_s[:3, MODALITIES.index("gas")] = False
+st = SogCLRState(0.9, 50)
+v_sog, parts_sog = masked_all_pairs_loss(emb_s, mask_s, 0.1, ids=ids_s[:10], sogclr=st)
+v_plain, parts_plain = masked_all_pairs_loss(emb_s, mask_s, 0.1)
+assert abs(float(v_sog) - float(v_plain)) < 1e-5 and parts_sog.keys() == parts_plain.keys() and \
+    set(st.log_u) == {f"{x}->{y}" for a, b in pairs(MODALITIES) for x, y in ((a, b), (b, a))} and \
+    st.row_of == {100 + i: i for i in range(10)} and torch.equal(st.rows(ids_s[:10].flip(0)), torch.arange(9, -1, -1)), \
+    "every pair and direction keeps its own averages, galaxies keep their rows by id, the value is the plain loss"
+try:
+    masked_all_pairs_loss(emb_s, mask_s, 0.1, ids=ids_s[:10], sogclr=st,
+                          queue={m: (emb_s[m][:2], ids_s[:2], ids_s[:2]) for m in MODALITIES})
+    raise AssertionError("sogclr with a queue should be refused")
+except ValueError:
+    pass
+train_clip.main(["--set", *common, "epochs=2", "sogclr=true", "learn_temperature=true", f"out_dir=\"{tmp / 'sog'}\""])
+sog_h = json.loads((tmp / "sog" / "history.json").read_text())
+sog_ck = load_checkpoint(tmp / "sog" / "latest.pt")["sogclr"]
+want_ids = sorted((99 - 8 * (i % 2)) * 2**32 + i for i in range(96))
+assert all(np.isfinite(sog_h["train_loss"])) and sorted(sog_ck["ids"].tolist()) == want_ids and \
+    bool(torch.isfinite(sog_ck["log_u"]["stars->dm"]).all()) and sog_ck["n_negatives"] == 95, \
+    "a SogCLR run trains, gives each training galaxy a row and checkpoints its averages (|S| = 96 - 1)"
+sog_loaded = []
+sog_load_before = SogCLRState.load_state_dict
+SogCLRState.load_state_dict = lambda self, sd, device=None: sog_loaded.append(sd) or sog_load_before(self, sd, device)
+try:
+    train_clip.main(["--set", *common, "epochs=3", "sogclr=true", "learn_temperature=true",
+                     f"out_dir=\"{tmp / 'sog'}\""])
+finally:
+    SogCLRState.load_state_dict = sog_load_before
+assert len(sog_loaded) == 1 and torch.equal(sog_loaded[0]["ids"], sog_ck["ids"]) and \
+    len(load_checkpoint(tmp / "sog" / "latest.pt")["sogclr"]["ids"]) == 96, "resumed with its averages, no new rows"
+train_clip.build_datasets = build_before
+for bad in (["queue_momentum=0.5"], ["queue_size=16", "queue_momentum=1.0"], ["queue_size=16", "queue_momentum=-0.1"],
+            ["min_temperature=0"], ["min_temperature=0.1"], ["sogclr=true", "queue_size=16"],
+            ["sogclr=true", "gpus=2"], ["sogclr=true", "sogclr_gamma=0"], ["sogclr=true", "sogclr_gamma=1.5"]):
+    try:
+        train_clip.TrainConfig.from_file(None, bad)
+        raise AssertionError(f"{bad} should be refused")
+    except SystemExit:
+        pass
+print("PASS queue fixes: min_temperature floors the learned temperature (default 0.01 unchanged); queue_momentum "
+      "queues a momentum copy's embeddings instead of the live ones, logs their cosine, checkpoints and restores the "
+      "copy; SogCLR's loss has the plain InfoNCE's value, its gradient with gamma 1 and |S| = batch - 1, mixes each "
+      "galaxy's running average with weight gamma, gives the gradient grad g^ / (1/|S| + u), stays finite at "
+      "temperature 0.01, keeps rows by galaxy id per pair and direction, trains, checkpoints and resumes; all three are "
+      "refused out of range, without a queue (momentum) or with one (SogCLR)")
+# Stage G split: splits_descendant.h5 is every run's default split (training and evaluation); index.h5's on request
+captured = []
+train_clip.PointCloudDataset = lambda root, split, **kw: captured.append((split, kw)) or FakeSet(split, kw)
+real_build(train_clip.TrainConfig.from_file(None, ['radius="full"', "val_snapshots=[99]"]))
+assert [(sp, kw["split_file"]) for sp, kw in captured] == [("train", "splits_descendant.h5"),
+                                                            ("val", "splits_descendant.h5")], captured
+assert captured[1][1]["snapshots"] == [99], "val_snapshots still apply"
+captured.clear()
+real_build(train_clip.TrainConfig.from_file(None, ['radius="full"', 'split_file="index.h5"']))
+assert [kw["split_file"] for _, kw in captured] == ["index.h5"] * 2, "index.h5, by name: the store's own split"
+train_clip.PointCloudDataset = real_dataset
+assert train_clip.TrainConfig.from_file(None, []).split_file == train_clip.LEAK_FREE_SPLIT, "the default split"
+assert train_clip.TrainConfig.from_file(None, ['split_file=""']).split_file == train_clip.INDEX_SPLIT
+try:
+    train_clip.TrainConfig.from_file(None, ["split_file=3"])
+    raise AssertionError("split_file must be a file name")
+except SystemExit:
+    pass
+got = []
+evaluation_mod.PointCloudDataset = lambda root, split, **kw: got.append(kw)
+evaluation_mod.run_dataset(train_clip.TrainConfig.from_file(None, []), "val")
+evaluation_mod.run_dataset(train_clip.TrainConfig.from_file(None, ['split_file="index.h5"']), "val")
+evaluation_mod.PointCloudDataset = real_eval_ds
+assert [g["split_file"] for g in got] == ["splits_descendant.h5", "index.h5"], "evaluation reads the same split"
+assert json.loads((tmp / "stage_f_raw" / "config.json").read_text())["split_file"] == train_clip.LEAK_FREE_SPLIT, \
+    "a run records its split in config.json"
+store = tmp / "store_g"
+store.mkdir()
+own = train_clip.TrainConfig.from_file(None, [f'data="{store}"', 'split_file="index.h5"'])
+assert train_clip.split_warning(own) is None, "no split file in the store: nothing to warn about"
+(store / train_clip.LEAK_FREE_SPLIT).write_bytes(b"")
+assert "index.h5's split" in train_clip.split_warning(own), "the store has the file and the run does not use it"
+assert train_clip.split_warning(train_clip.TrainConfig.from_file(None, [f'data="{store}"'])) is None
+stage_g = sorted((REPO / "configs").glob("clip_stage_g_*.json"))
+assert stage_g, "Stage G has configs"
+for path in stage_g:
+    gc = train_clip.TrainConfig.from_file(str(path), [])
+    assert gc.split_file == train_clip.LEAK_FREE_SPLIT, f"{path.name} must use {train_clip.LEAK_FREE_SPLIT}"
+    assert gc.out_dir.startswith("outputs/clip/stage_g/") and gc.run_name in gc.out_dir, path.name
+f01_cfg = json.loads((REPO / "configs" / "clip_stage_f_f01.json").read_text())
+g01_cfg = json.loads((REPO / "configs" / "clip_stage_g_g01.json").read_text())
+assert {k for k in f01_cfg.keys() | g01_cfg.keys() if f01_cfg.get(k) != g01_cfg.get(k)} == \
+    {"run_name", "out_dir", "embed_dim", "split_file"} and g01_cfg["embed_dim"] == 1024, \
+    "g01 = f01 with a 1,024-d embedding on the Stage G split"
+g02_cfg = json.loads((REPO / "configs" / "clip_stage_g_g02.json").read_text())
+assert {k for k in g01_cfg.keys() | g02_cfg.keys() if g01_cfg.get(k) != g02_cfg.get(k)} == \
+    {"run_name", "out_dir", "rotation"} and g02_cfg["rotation"] == "independent", "g02 = g01 with independent rotations"
+g03_cfg = json.loads((REPO / "configs" / "clip_stage_g_g03.json").read_text())
+assert {k for k in g01_cfg.keys() | g03_cfg.keys() if g01_cfg.get(k) != g03_cfg.get(k)} == \
+    {"run_name", "out_dir", "points", "repeat_points", "gpus"} and g03_cfg["points"] == 32768 and \
+    g03_cfg["repeat_points"] is True and g03_cfg["gpus"] == 2, \
+    "g03 = g01 at 32,768 points with repeated particles, its batch of 256 shared out over 2 GPUs (222 GiB on one)"
+g04_cfg = json.loads((REPO / "configs" / "clip_stage_g_g04.json").read_text())
+assert {k for k in g03_cfg.keys() | g04_cfg.keys() if g03_cfg.get(k) != g04_cfg.get(k)} == \
+    {"run_name", "out_dir", "rotation"} and g04_cfg["rotation"] == "independent", \
+    "g04 = g03 with independent rotations (as g02 is to g01)"
+g05_cfg = json.loads((REPO / "configs" / "clip_stage_g_g05.json").read_text())
+assert {k for k in g04_cfg.keys() | g05_cfg.keys() if g04_cfg.get(k) != g05_cfg.get(k)} == \
+    {"run_name", "out_dir", "encoder", "pointnet_checkpoint", "gpus"} and g05_cfg["encoder"] == "pointnet2" and \
+    g05_cfg["pointnet_checkpoint"] is False and g05_cfg["gpus"] == 1, \
+    "g05 = g04 with PointNet++ (f14's encoder settings; pointnet_checkpoint is PointNet's only) on one GPU " \
+    "(f14, the same encoder at 32,768 points, peaked at 53.5 GB on one H200)"
+g06_cfg = json.loads((REPO / "configs" / "clip_stage_g_g06.json").read_text())
+f10_cfg = json.loads((REPO / "configs" / "clip_stage_f_f10.json").read_text())
+assert {k for k in g05_cfg.keys() | g06_cfg.keys() if g05_cfg.get(k) != g06_cfg.get(k)} == \
+    {"run_name", "out_dir", "encoder"} and g06_cfg["encoder"] == "pointnext" and g06_cfg["gpus"] == 1 and \
+    all(g06_cfg[k] == f10_cfg[k] for k in ("nx_width", "nx_centres", "nx_neighbours", "nx_widths", "nx_blocks",
+                                          "nx_expansion", "sa_sampling")), \
+    "g06 = g05 with PointNeXt (f10's encoder settings, which g05's config already carries) on one GPU " \
+    "(estimated 70-90 GiB at 32,768 points: one H200)"
+g07_cfg = json.loads((REPO / "configs" / "clip_stage_g_g07.json").read_text())
+f13_cfg = json.loads((REPO / "configs" / "clip_stage_f_f13.json").read_text())
+LF_KEYS = ("learned_frame", "lf_widths", "lf_scalar_widths", "lf_points", "lf_checkpoint")
+assert {k for k in g05_cfg.keys() | g07_cfg.keys() if g05_cfg.get(k) != g07_cfg.get(k)} == \
+    {"run_name", "out_dir", *LF_KEYS} and all(g07_cfg[k] == f13_cfg[k] for k in LF_KEYS) and \
+    g07_cfg["learned_frame"] is True and g07_cfg["principal_axes"] is False and g07_cfg["gpus"] == 1, \
+    "g07 = g05 with the learned frame (f13's frame settings: all points, half widths, recomputed layers) on " \
+    "one GPU (estimated about 98 GB at 32,768 points: one H200)"
+g08_cfg = json.loads((REPO / "configs" / "clip_stage_g_g08.json").read_text())
+f12_cfg = json.loads((REPO / "configs" / "clip_stage_f_f12.json").read_text())
+assert {k for k in g05_cfg.keys() | g08_cfg.keys() if g05_cfg.get(k) != g08_cfg.get(k)} == \
+    {"run_name", "out_dir", "encoder", "width", "depth", "heads", "patch_size", "patch_centres", "patch_checkpoint",
+     "lr", "gpus"} and g08_cfg["encoder"] == "pointmae" and g08_cfg["patch_checkpoint"] is True and \
+    all(g08_cfg[k] == f12_cfg[k] for k in ("width", "depth", "heads", "patches", "patch_centres", "lr")) and \
+    g08_cfg["patches"] * g08_cfg["patch_size"] == g08_cfg["points"] and g08_cfg["gpus"] == 2, \
+    "g08 = g05 with the patch encoder under its Point-MAE name (f12's settings; patches x patch_size = points, as " \
+    "in f05 and f12) on 2 GPUs, its per-patch PointNet recomputed in the backward pass: without that, job 190973 " \
+    "ran out of memory at its first step (125.4 GiB allocated and 9.6 GiB fragmented of an H200's 139.8)"
+g09_cfg = json.loads((REPO / "configs" / "clip_stage_g_g09.json").read_text())
+f04_cfg = json.loads((REPO / "configs" / "clip_stage_f_f04.json").read_text())
+assert {k for k in g05_cfg.keys() | g09_cfg.keys() if g05_cfg.get(k) != g09_cfg.get(k)} == \
+    {"run_name", "out_dir", "encoder", "vn_checkpoint", "gpus"} and g09_cfg["encoder"] == "vn_pointnet" and \
+    all(g09_cfg[k] == f04_cfg[k] for k in ("vn_widths", "vn_scalar_widths", "vn_checkpoint", "lr")) and \
+    g09_cfg["gpus"] == 4, \
+    "g09 = g05 with Vector Neurons (f04's settings, layers recomputed) on 4 GPUs (about 499 GiB on one; f04 " \
+    "peaked at 124.8 GiB doing one GPU's share)"
+g10_cfg = json.loads((REPO / "configs" / "clip_stage_g_g10.json").read_text())
+f17_cfg = json.loads((REPO / "configs" / "clip_stage_f_f17.json").read_text())
+Q_KEYS = ("queue_size", "queue_start_epoch", "queue_ramp_step", "queue_ramp_every", "queue_max", "queue_mask_twins")
+g10 = train_clip.TrainConfig.from_file(str(REPO / "configs" / "clip_stage_g_g10.json"), [])
+assert {k for k in g05_cfg.keys() | g10_cfg.keys() if g05_cfg.get(k) != g10_cfg.get(k)} == \
+    {"run_name", "out_dir", *Q_KEYS, "queue_normalize_negatives"} and all(g10_cfg[k] == f17_cfg[k] for k in Q_KEYS) and \
+    g10.queue_normalize_negatives and g10.learn_temperature and g10.gpus == 1 and \
+    [train_clip.queue_rows(g10, e) for e in (10, 11, 15, 16, 31, 385, 386, 600)] == \
+    [0, 64, 64, 128, 320, 4800, 4864, 4864], \
+    "g10 = g05 with f17's queue (64 galaxies from epoch 11, 64 more every 5 epochs, 4,864 from epoch 386) and " \
+    "normalized negatives, the temperature learned as in g05 (f17, with the summed queue, collapsed at epochs " \
+    "31-35 as it neared the 0.01 floor), on one GPU (the queue is one-GPU only)"
+for name, changed in {"g11": {"queue_momentum": 0.995}, "g12": {"queue_mask_twins": True},
+                      "g13": {"min_temperature": 0.02}, "g14": {"queue_start_epoch": 300}}.items():
+    fix_cfg = json.loads((REPO / "configs" / f"clip_stage_g_{name}.json").read_text())
+    assert {k for k in g10_cfg.keys() | fix_cfg.keys() if g10_cfg.get(k) != fix_cfg.get(k)} == \
+        {"run_name", "out_dir", *changed} and all(fix_cfg[k] == v for k, v in changed.items()) and \
+        fix_cfg["run_name"].startswith(name + "_") and fix_cfg["out_dir"].endswith("/" + fix_cfg["run_name"]), \
+        f"{name} = g10 with one change: {changed}"
+g14 = train_clip.TrainConfig.from_file(str(REPO / "configs" / "clip_stage_g_g14.json"), [])
+assert [train_clip.queue_rows(g14, e) for e in (299, 300, 304, 305, 600)] == [0, 64, 64, 128, 3904], \
+    "g14 starts g10's queue at epoch 300 and grows it to 3,904 by epoch 600"
+g15_cfg = json.loads((REPO / "configs" / "clip_stage_g_g15.json").read_text())
+g15 = train_clip.TrainConfig.from_file(str(REPO / "configs" / "clip_stage_g_g15.json"), [])
+assert {k for k in g05_cfg.keys() | g15_cfg.keys() if g05_cfg.get(k) != g15_cfg.get(k)} == \
+    {"run_name", "out_dir", "sogclr", "sogclr_gamma"} and g15.sogclr and g15.sogclr_gamma == 0.9 and \
+    not g15.queue_size and g15.learn_temperature, "g15 = g05 with SogCLR (gamma 0.9), no queue"
+print(f"PASS Stage G split: {train_clip.LEAK_FREE_SPLIT} is the default for training and evaluation (both "
+      f"datasets, val_snapshots kept, recorded in config.json), split_file=\"index.h5\" (or empty) gives the store's "
+      f"own split, a run that does so on a store with the file gets a warning, all {len(stage_g)} Stage G "
+      f"configs use it and write to outputs/clip/stage_g, g01 is f01 with a 1,024-d embedding, g02 is g01 with "
+      f"independent rotations, g03 is g01 at 32,768 points on 2 GPUs, g04 is g03 with independent rotations, "
+      f"g05 is g04 with PointNet++ on one GPU, g06 is g05 with PointNeXt, g07 is g05 with the learned "
+      f"frame, g08 is g05 with the patch encoder (pointmae) on 2 GPUs, g09 is g05 with Vector Neurons "
+      f"on 4 GPUs, g10 is g05 with f17's queue and normalized negatives, g11-g14 are g10 with a momentum "
+      f"encoder, twin masking, a 0.02 temperature floor or the queue from epoch 300, and g15 is g05 with SogCLR")
+
+# Twins: one run submitted to two nodes under its name (g01/g02 on trinity and sacramento); only one may train at once
+import os                                                                                # noqa: E402
+import subprocess                                                                        # noqa: E402
+twin_cfg = train_clip.TrainConfig.from_file(None, ['run_name="g01_twin_test"'])
+calls, ran, fake = [], [], {}
+saved = (train_clip._squeue, train_clip.subprocess.run,
+         {k: os.environ.get(k) for k in ("SLURM_JOB_ID", "SLURM_JOB_NAME", "USER")})
+
+
+def fake_squeue(*args):
+    calls.append(args)
+    return fake["mine"] if "-j" in args else fake["RUNNING" if "RUNNING" in args else "PENDING"]
+
+
+def broken_squeue(*args):
+    raise subprocess.CalledProcessError(1, "squeue")
+
+
+try:
+    train_clip._squeue = fake_squeue
+    train_clip.subprocess.run = lambda cmd, **kw: ran.append(cmd) or subprocess.CompletedProcess(cmd, 0, "", "")
+    for k in ("SLURM_JOB_ID", "SLURM_JOB_NAME"):
+        os.environ.pop(k, None)
+    assert train_clip.running_twin(twin_cfg) is None and not calls, "outside SLURM: no squeue call, no twin"
+    os.environ.update(SLURM_JOB_ID="200", SLURM_JOB_NAME="clip3d", USER="someone")
+    assert train_clip.running_twin(twin_cfg) is None and train_clip.cancel_pending_twins(twin_cfg) == [] \
+        and not calls, "a job not named after its run has no twins"
+    os.environ["SLURM_JOB_NAME"] = "g01_twin_test"
+    fake.update(mine="2026-12-10T04:00:00\n", PENDING="300\n")
+    for running, expect, why in [
+            ("200 2026-12-10T04:00:00\n100 2026-12-10T03:55:00\n", "100", "a twin that started earlier keeps the run"),
+            ("200 2026-12-10T04:00:00\n300 2026-12-10T04:05:00\n", None, "a twin that started later yields"),
+            ("200 2026-12-10T04:00:00\n150 2026-12-10T04:00:00\n", "150", "same second: the lower job id keeps it"),
+            ("200 2026-12-10T04:00:00\n250 2026-12-10T04:00:00\n", None, "same second, higher job id: it yields"),
+            ("200 2026-12-10T04:00:00\n", None, "only this job runs")]:
+        fake["RUNNING"] = running
+        assert train_clip.running_twin(twin_cfg) == expect, why
+    fake["RUNNING"] = "200 2026-12-10T04:00:00\n100 2026-12-10T03:55:00\n"
+    try:
+        train_clip.main(["--set", 'run_name="g01_twin_test"'])
+        raise AssertionError("main() must not train while a twin trains")
+    except SystemExit as e:
+        assert e.code == 3 and ran == [["scontrol", "requeue", "200"]], (e.code, ran)
+    ran.clear()
+    assert train_clip.cancel_pending_twins(twin_cfg) == ["300"] and ran == [["scancel", "300"]], ran
+    train_clip._squeue = broken_squeue
+    assert train_clip.running_twin(twin_cfg) is None and train_clip.cancel_pending_twins(twin_cfg) == [], \
+        "squeue failing: train, cancel nothing"
+finally:
+    train_clip._squeue, train_clip.subprocess.run = saved[0], saved[1]
+    for k, v in saved[2].items():
+        os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
+print("PASS twins: a job named after its run trains only when no twin started before it (else it requeues itself), "
+      "cancels pending twins once the run finished, and leaves jobs not named after the run, or a failing squeue, alone")
 shutil.rmtree(tmp, ignore_errors=True)
 print("ALL TESTS PASSED")

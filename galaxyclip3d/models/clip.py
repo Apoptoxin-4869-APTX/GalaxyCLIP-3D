@@ -155,8 +155,13 @@ class MultiModalCLIP(nn.Module):
                  columns: dict[str, list[int]] | None = None, shared_encoder: bool = False,
                  point_invariants: bool = False, principal_axes: bool = False, learned_frame: bool = False,
                  lf_widths=(16, 32, 64), lf_scalar_widths=(32, 64, 128), lf_points: int = 1024,
-                 lf_checkpoint: bool = False, **encoder_kw):
+                 lf_checkpoint: bool = False, min_temperature: float = 0.01, **encoder_kw):
         super().__init__()
+        if not 0.0 < min_temperature <= temperature:
+            raise ValueError(f"min_temperature must be in (0, temperature], got {min_temperature} "
+                             f"(temperature {temperature})")
+        # the temperature's floor, as a cap on the logit scale (CLIP's: 100, i.e. temperature 0.01, the default)
+        self.max_logit_scale = math.log(1.0 / min_temperature)
         if encoder == "vn_pointnet" and (principal_axes or learned_frame):
             raise ValueError("principal_axes and learned_frame do nothing for vn_pointnet, which is rotation-proof by "
                              "construction")
@@ -198,7 +203,7 @@ class MultiModalCLIP(nn.Module):
             self.register_buffer("logit_scale", scale)
 
     def temperature(self) -> torch.Tensor:
-        return 1.0 / self.logit_scale.clamp(max=math.log(100.0)).exp()
+        return 1.0 / self.logit_scale.clamp(max=self.max_logit_scale).exp()
 
     def embed(self, modality: str, cloud: torch.Tensor) -> torch.Tensor:
         if self.frames is not None:

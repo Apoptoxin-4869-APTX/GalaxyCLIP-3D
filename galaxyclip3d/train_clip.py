@@ -36,8 +36,15 @@ computed at the start (dataset.feature_stats), saved as out_dir/feature_stats.js
 on resume and by evaluation (feature_stats names such a file to reuse it).
 
 `snapshots` picks the snapshots to train on (default: all in the dataset) and `val_snapshots` the ones to validate on
-(default: the same). On tng50-1.pointclouds/complete (six snapshots), val_snapshots=[99] keeps validation on the
-galaxies of the v3 runs, so their recall stays comparable.
+(default: the same). On tng50-1.pointclouds/complete (six snapshots), val_snapshots=[99] with split_file="index.h5"
+validates on the galaxies of the v3 runs, so their recall stays comparable (the default split deals them afresh).
+
+`split_file` names the file in the store that holds the training/validation split. The default, for every run since
+2026-12-09, is "splits_descendant.h5" (tools/split_by_descendant.py): every entry in the split of its final
+descendant's z = 0 halo, so no galaxy is in training at one snapshot and in validation at another, and whole halos
+dealt so that both sets hold the same mix of host mass, stellar mass, star formation, gas, size and snapshot
+(DATASET.md, Split by final descendant). split_file="index.h5" uses the store's own split column instead, for stores without that file
+(v3); a run that does so on a store with the file logs a warning.
 
 `gpus` > 1 trains data-parallel on that many GPUs of one node: one process per GPU, started here (run_distributed),
 which also passes SLURM's SIGUSR1 on to them. `batch_size` stays the whole batch: each GPU draws batch_size / gpus
@@ -53,7 +60,32 @@ before `queue_start_epoch` (as logged), then `queue_size`, plus `queue_ramp_step
 most `queue_max` (queue_rows). A galaxy's own earlier embedding is never its negative, and with `queue_mask_twins`
 neither are those of its other snapshots. The queue is not checkpointed: after a resume it refills within K /
 batch_size steps. In 2D, switching it on at full size collapsed retrieval (K >= 512 at once); growing it survived.
-One GPU only for now.
+One GPU only for now. Summed over batch_size - 1 + K negatives, the loss grows like ln(batch_size + K) for a fixed
+model, and once K is large every galaxy counts about as much, whether the model already matches it or not;
+`queue_normalize_negatives` weights each galaxy's negatives by its batch negatives over all its valid ones, so they
+weigh as much together as the batch's own (multimodal.queued_info_nce_loss; close to SogCLR's global contrastive
+loss, Yuan et al. 2022). The positive keeps its weight and the hardest negatives of the whole pool still lead.
+
+`queue_momentum` > 0 fills the queue from a momentum copy of the model instead (MoCo, He et al. 2020; ALBEF, Li et al.
+2021): an exponential moving average of the weights with that decay (training.ModelEMA, updated after every optimizer
+step) embeds each batch again, without gradients, and those embeddings are queued. The queued negatives then come from
+a slowly changing encoder, not from the live one as it was a step or two before, which MoCo found fails to train
+(momentum 0). Every queue run without it collapsed once the queue held more than one batch (f16, f17, f19, f20, g10).
+The copy is checkpointed; the epoch line gives the mean cosine between the live and the momentum embedding of the
+batch's galaxies (how far the copy lags).
+
+`min_temperature` is the floor of the temperature (CLIP caps the logit scale at 100, i.e. 0.01, the default). With a
+queue the learned temperature reached 0.01 by epoch ~37 (f17, g10), against ~300 without one (g05).
+
+`sogclr` replaces the queue with SogCLR's per-galaxy running normalizers (Yuan et al. 2022; for CLIP, FastCLIP, Wei et
+al. 2024). The loss becomes the global one, every galaxy contrasted with all |S| = N - 1 other training galaxies:
+log(1 + |S| g_i), g_i the mean over them of exp((s_ij - s_ii) / temperature), with gradient grad g_i / (1/|S| + g_i).
+The batch estimates g_i (its mean over the batch's negatives) and grad g_i; the denominator uses u_i, the galaxy's
+moving average of the batch estimates, u_i <- (1 - sogclr_gamma) u_i + sogclr_gamma g^_i, one per galaxy and loss
+direction (queue.SogCLRState, checkpointed; multimodal.sogclr_info_nce_loss). No old embedding is used, only these
+scalars. Against the batch's own InfoNCE the positive weighs 1/|S| instead of 1/(batch_size - 1), so a galaxy the
+batch already matches keeps its push; with sogclr_gamma = 1 and |S| = batch_size - 1 the gradient is exactly the plain
+InfoNCE's. The logged loss stays the batch's plain InfoNCE, comparable with the other runs. One GPU, no queue.
 """
 from __future__ import annotations
 
@@ -62,6 +94,7 @@ import dataclasses
 import json
 import math
 import os
+import subprocess
 import sys
 import time
 from dataclasses import dataclass, field
@@ -76,9 +109,13 @@ from .models import MultiModalCLIP
 from .multimodal import MODALITIES, masked_all_pairs_loss, masked_recall, pairs, shuffle_partners
 from .pointclouds.config import FULL
 from .pointclouds.sampling import INPUTS, cloud_features, input_columns
-from .queue import GalaxyQueue
+from .queue import GalaxyQueue, SogCLRState
 from .training import ModelEMA, ZClipState
 from .utils import install_requeue_handler, load_checkpoint, save_checkpoint, should_stop, stable_wandb_id
+
+
+LEAK_FREE_SPLIT = "splits_descendant.h5"         # the default split (tools/split_by_descendant.py, since Stage G)
+INDEX_SPLIT = "index.h5"                         # the store's own split column
 
 
 @dataclass
@@ -101,6 +138,8 @@ class TrainConfig:
     points: int = 0                           # points per cloud; 0 = the dataset's budget (2,048)
     repeat_points: bool = False               # raw stores: points may exceed min_particles; a galaxy with fewer
                                               # particles gives every one once and repeats only the surplus
+    split_file: str = LEAK_FREE_SPLIT         # the split: this file in the store (no galaxy in both training and
+                                              # validation at any snapshot); "index.h5" = the store's own split
     common_radii: list | None = None          # keep only galaxies usable (modalities on) at every one of these spheres
     inputs: str = "all"                       # all | no_velocities | no_scalars (columns the encoders see)
     drop_inputs: list = field(default_factory=list)   # physical values hidden from the encoders as well, each
@@ -121,13 +160,14 @@ class TrainConfig:
                                               # inside the sphere; 0 = the dataset's 4,096, only higher values work
     modalities: list = field(default_factory=lambda: list(MODALITIES))   # trained and scored (at least two)
     # model
-    encoder: str = "patch"                   # patch | pointnet | pointnet2 | pointnext | vn_pointnet
+    encoder: str = "patch"                   # patch (= pointmae) | pointnet | pointnet2 | pointnext | vn_pointnet
     width: int = 384
     depth: int = 6
     heads: int = 6
     patches: int = 128
     patch_size: int = 32
     patch_centres: str = "fps"                # fps | radial (centres picked in radially equalised positions)
+    patch_checkpoint: bool = False            # patch / pointmae: recompute the per-patch PointNet in the backward pass
     pointnet_widths: list = field(default_factory=lambda: [64, 128, 256, 512])   # pointnet2: its final PointNet
     pointnet_checkpoint: bool = False         # pointnet: recompute layers in the backward pass (saves GPU memory)
     sa_centres: list = field(default_factory=lambda: [512, 128])      # pointnet2: centres per set-abstraction level
@@ -149,7 +189,8 @@ class TrainConfig:
     embed_dim: int = 512
     temperature: float = 0.07
     learn_temperature: bool = False
-    loss_pairs: str = "all"                   # all | stars_anchor (train only the 3 stars-X pairs; val keeps all 12)
+    min_temperature: float = 0.01             # floor of the temperature (CLIP's logit-scale cap of 100 = 0.01)
+    loss_pairs: str = "all"                  # all | stars_anchor (train only the 3 stars-X pairs; val keeps all 12)
     # optimisation
     batch_size: int = 256                     # the whole (contrastive) batch, shared out over the GPUs
     gpus: int = 1                             # > 1: data-parallel on that many GPUs of one node (see the docstring)
@@ -175,6 +216,11 @@ class TrainConfig:
     queue_ramp_every: int = 1
     queue_max: int = 0                        # most galaxies queued (0 = no cap)
     queue_mask_twins: bool = False            # also keep a galaxy's other snapshots out of its queued negatives
+    queue_normalize_negatives: bool = False   # negatives weigh as much together as the batch's own (see the docstring)
+    queue_momentum: float = 0.0               # > 0: a momentum (EMA) copy of the model with this decay fills the queue
+    # SogCLR: per-galaxy running normalizers instead of a queue (see the docstring)
+    sogclr: bool = False
+    sogclr_gamma: float = 0.9                 # weight of each new batch estimate in a galaxy's running average
     # evaluation and logging
     eval_every: int = 5
     ks: list = field(default_factory=lambda: [1, 5, 10])
@@ -185,9 +231,12 @@ class TrainConfig:
     wandb_project: str = "galaxyclip3d"
 
     def __post_init__(self):
+        if not isinstance(self.split_file, str):
+            raise SystemExit(f"split_file must be a file name in the store, got {self.split_file!r}")
+        self.split_file = self.split_file or INDEX_SPLIT
         for k, ok in (("inputs", INPUTS), ("loss_pairs", ("all", "stars_anchor")), ("patch_centres", ("fps", "radial")),
                       ("dm_aperture", DM_APERTURES),
-                      ("encoder", ("patch", "pointnet", "pointnet2", "pointnext", "vn_pointnet")),
+                      ("encoder", ("patch", "pointmae", "pointnet", "pointnet2", "pointnext", "vn_pointnet")),
                       ("sa_sampling", ("radial", "fps"))):
             if getattr(self, k) not in ok:
                 raise SystemExit(f"{k} must be one of {ok}, got {getattr(self, k)!r}")
@@ -209,6 +258,8 @@ class TrainConfig:
             raise SystemExit("shared_encoder needs encoder=pointnet")
         if self.pointnet_checkpoint and self.encoder != "pointnet":
             raise SystemExit("pointnet_checkpoint needs encoder=pointnet")
+        if self.patch_checkpoint and self.encoder not in ("patch", "pointmae"):
+            raise SystemExit("patch_checkpoint needs encoder=patch (or pointmae)")
         given = list(self.modalities)
         if len(given) < 2 or set(given) - set(MODALITIES) or len(set(given)) != len(given):
             raise SystemExit(f"modalities must be at least two distinct names from {MODALITIES}, got {given}")
@@ -273,6 +324,19 @@ class TrainConfig:
                              f"{self.queue_start_epoch}, {self.queue_ramp_every}")
         if self.queue_size and (self.gpus > 1 or self.control != "none"):
             raise SystemExit("the memory queue is for one GPU with control=none (not implemented with gpus > 1)")
+        if self.queue_normalize_negatives and not self.queue_size:
+            raise SystemExit("queue_normalize_negatives weights the memory queue's negatives: it needs queue_size > 0")
+        if not 0.0 <= self.queue_momentum < 1.0:
+            raise SystemExit(f"queue_momentum must be in [0, 1) (0 = off), got {self.queue_momentum}")
+        if self.queue_momentum and not self.queue_size:
+            raise SystemExit("queue_momentum fills the memory queue: it needs queue_size > 0")
+        if not 0.0 < self.min_temperature <= self.temperature:
+            raise SystemExit(f"min_temperature must be in (0, temperature], got {self.min_temperature} "
+                             f"(temperature {self.temperature})")
+        if self.sogclr and (self.queue_size or self.gpus > 1 or self.control != "none"):
+            raise SystemExit("sogclr replaces the memory queue and is for one GPU with control=none")
+        if not 0.0 < self.sogclr_gamma <= 1.0:
+            raise SystemExit(f"sogclr_gamma must be in (0, 1], got {self.sogclr_gamma}")
 
     @classmethod
     def from_file(cls, path: str | None, overrides: list[str]) -> "TrainConfig":
@@ -324,7 +388,23 @@ def build_model(cfg: TrainConfig) -> MultiModalCLIP:
                           nx_neighbours=tuple(cfg.nx_neighbours), nx_widths=tuple(cfg.nx_widths),
                           nx_blocks=tuple(cfg.nx_blocks), nx_expansion=cfg.nx_expansion,
                           vn_widths=tuple(cfg.vn_widths), vn_scalar_widths=tuple(cfg.vn_scalar_widths),
-                          vn_checkpoint=cfg.vn_checkpoint, pointnet_checkpoint=cfg.pointnet_checkpoint)
+                          vn_checkpoint=cfg.vn_checkpoint, pointnet_checkpoint=cfg.pointnet_checkpoint,
+                          patch_checkpoint=cfg.patch_checkpoint, min_temperature=cfg.min_temperature)
+
+
+def split_source(cfg: TrainConfig) -> str:
+    """The split file the datasets read, always by name: "index.h5" is the store's own split column (a dataset given no
+    name would read the store's splits_descendant.h5 whenever it has one)."""
+    return cfg.split_file
+
+
+def split_warning(cfg: TrainConfig) -> str | None:
+    """A warning when the run uses index.h5's split although the store has LEAK_FREE_SPLIT, the default split, in
+    which no galaxy is in training at one snapshot and in validation at another."""
+    if cfg.split_file != INDEX_SPLIT or not (Path(cfg.data) / LEAK_FREE_SPLIT).exists():
+        return None
+    return (f"warning: this run uses index.h5's split, although {cfg.data} has {LEAK_FREE_SPLIT}, the default split "
+            f"in which no galaxy is in training at one snapshot and in validation at another (DATASET.md)")
 
 
 def build_datasets(cfg: TrainConfig, stats: dict | None = None):
@@ -335,7 +415,7 @@ def build_datasets(cfg: TrainConfig, stats: dict | None = None):
               rvmax_subset=cfg.rvmax_subset, min_particles=cfg.min_particles or None, modalities=cfg.modalities,
               size_input=cfg.size_input, positions=cfg.positions, velocities=cfg.velocities,
               position_unit_kpc=cfg.position_unit_kpc, velocity_unit_kms=cfg.velocity_unit_kms,
-              repeat_points=cfg.repeat_points)
+              repeat_points=cfg.repeat_points, split_file=split_source(cfg))
     val_kw = kw if cfg.val_snapshots is None else {**kw, "snapshots": cfg.val_snapshots}
     train = PointCloudDataset(cfg.data, "train", stats=stats, **kw)
     return train, PointCloudDataset(cfg.data, "val", stats=getattr(train, "stats", None), **val_kw)
@@ -566,6 +646,10 @@ def train(cfg: TrainConfig, rank: int = 0, world: int = 1, port: int = 0) -> Non
     model = build_model(cfg).to(device)
     ema_model = build_model(cfg).to(device) if cfg.ema_decay > 0 else None
     ema = ModelEMA(model, ema_model, cfg.ema_decay) if ema_model is not None else None
+    # queue_momentum: the queue's slowly moving copy of the model (MoCo / ALBEF); sogclr: per-galaxy normalizers
+    mom_model = build_model(cfg).to(device) if cfg.queue_momentum > 0 else None
+    mom = ModelEMA(model, mom_model, cfg.queue_momentum) if mom_model is not None else None
+    sogclr = SogCLRState(cfg.sogclr_gamma, len(train_ds) - 1) if cfg.sogclr else None
     opt = torch.optim.AdamW(param_groups(model, cfg.weight_decay), lr=cfg.lr, betas=tuple(cfg.betas))
     total = cfg.epochs * steps_per_epoch
     sched = torch.optim.lr_scheduler.LambdaLR(
@@ -587,6 +671,10 @@ def train(cfg: TrainConfig, rank: int = 0, world: int = 1, port: int = 0) -> Non
             scaler.load_state_dict(ck["scaler_state_dict"])
         if ema is not None and ck.get("ema"):
             ema.load_state_dict(ck["ema"])
+        if mom is not None and ck.get("queue_momentum"):
+            mom.load_state_dict(ck["queue_momentum"])
+        if sogclr is not None and ck.get("sogclr"):
+            sogclr.load_state_dict(ck["sogclr"], device)
         if zclip is not None and ck.get("zclip"):
             zclip.__dict__.update(ck["zclip"])
         start_epoch, step, history, best = ck["epoch"], ck["global_step"], ck["history"], ck.get("best", -1.0)
@@ -617,7 +705,7 @@ def train(cfg: TrainConfig, rank: int = 0, world: int = 1, port: int = 0) -> Non
                                                      "common_radii", "inputs", "drop_inputs",
                                                      "point_invariants", "principal_axes", "learned_frame",
                                                      "lf_widths", "lf_scalar_widths", "lf_points", "lf_checkpoint",
-                                                     "patch_centres",
+                                                     "patch_centres", "patch_checkpoint",
                                                      "shared_encoder", "loss_pairs", "dm_aperture", "rvmax_subset",
                                                      "sa_centres", "sa_neighbours", "sa_widths", "sa_sampling",
                                                      "nx_width", "nx_centres", "nx_neighbours", "nx_widths",
@@ -625,8 +713,12 @@ def train(cfg: TrainConfig, rank: int = 0, world: int = 1, port: int = 0) -> Non
                                                      "vn_checkpoint", "pointnet_checkpoint", "snapshots",
                                                      "val_snapshots", "gpus", "max_val_galaxies", "queue_size",
                                                      "queue_start_epoch", "queue_ramp_step", "queue_ramp_every",
-                                                     "queue_max", "queue_mask_twins")
+                                                     "queue_max", "queue_mask_twins", "queue_normalize_negatives",
+                                                     "queue_momentum", "min_temperature", "sogclr", "sogclr_gamma")
                 if getattr(cfg, k) != defaults[k]))
+    say(f"split: {cfg.split_file}")
+    if split_warning(cfg):
+        say(split_warning(cfg))
 
     def eval_model():
         return evaluate(ema_model if ema_model is not None else model, val_loader, device, cfg, amp_dtype)
@@ -636,6 +728,8 @@ def train(cfg: TrainConfig, rank: int = 0, world: int = 1, port: int = 0) -> Non
                         scheduler_state=sched.state_dict(), scaler_state=scaler.state_dict(), epoch=epoch,
                         global_step=step, history=history, config=dataclasses.asdict(cfg),
                         extra={"best": best, "ema": ema.state_dict() if ema is not None else None,
+                               "queue_momentum": mom.state_dict() if mom is not None else None,
+                               "sogclr": sogclr.state_dict() if sogclr is not None else None,
                                "zclip": dict(zclip.__dict__) if zclip is not None else None,
                                "feature_stats": run_stats})
 
@@ -667,6 +761,7 @@ def train(cfg: TrainConfig, rank: int = 0, world: int = 1, port: int = 0) -> Non
         if queue is not None:
             queue.resize(queue_rows(cfg, epoch + 1))
         t0, wait, losses, pair_sum, n = time.time(), 0.0, 0.0, {}, 0
+        mom_cos, mom_n = 0.0, 0                  # live vs momentum embeddings of the queued galaxies (queue_momentum)
         tw = time.time()
         for i, batch in enumerate(train_loader):
             if i >= steps_per_epoch:
@@ -688,8 +783,22 @@ def train(cfg: TrainConfig, rank: int = 0, world: int = 1, port: int = 0) -> Non
                 ids, lineage = galaxy_ids(batch, device)
                 loss, pair = masked_all_pairs_loss(emb, mask, temp, modalities=mods, pair_list=train_pairs,
                                                    queue=queue.negatives(), ids=ids, lineage=lineage,
-                                                   mask_twins=cfg.queue_mask_twins)
-                queue.push(emb, mask, ids, lineage)      # after reading it: a batch is never its own negative
+                                                   mask_twins=cfg.queue_mask_twins,
+                                                   normalize_negatives=cfg.queue_normalize_negatives)
+                pushed = emb
+                if mom is not None:                      # the momentum copy embeds the batch again for the queue
+                    with torch.no_grad(), torch.autocast(device.type, dtype=amp_dtype, enabled=amp_dtype is not None):
+                        pushed = mom.model(clouds)
+                    with torch.no_grad():
+                        cos = [(emb[m][mask[:, j]].detach() * pushed[m][mask[:, j]]).sum(-1)
+                               for j, m in enumerate(mods)]
+                        mom_cos += float(torch.cat(cos).mean())
+                        mom_n += 1
+                queue.push(pushed, mask, ids, lineage)   # after reading it: a batch is never its own negative
+            elif sogclr is not None:
+                ids, _ = galaxy_ids(batch, device)
+                loss, pair = masked_all_pairs_loss(emb, mask, temp, modalities=mods, pair_list=train_pairs, ids=ids,
+                                                   sogclr=sogclr)
             else:
                 loss, pair = masked_all_pairs_loss(emb, mask, temp, modalities=mods, pair_list=train_pairs)
             opt.zero_grad(set_to_none=True)
@@ -705,6 +814,8 @@ def train(cfg: TrainConfig, rank: int = 0, world: int = 1, port: int = 0) -> Non
             sched.step()
             if ema is not None:
                 ema.update()
+            if mom is not None:
+                mom.update()
             step += 1
             losses += float(loss.detach())
             for k, v in pair.items():
@@ -741,15 +852,19 @@ def train(cfg: TrainConfig, rank: int = 0, world: int = 1, port: int = 0) -> Non
         history.setdefault("gpu_peak_gb", []).append(gpu_gb)       # peak since the start of this process
         if queue is not None:
             history.setdefault("queue", []).append(queue.size)
+        if mom is not None:
+            history.setdefault("momentum_cosine", []).append(mom_cos / mom_n if mom_n else float("nan"))
         say(f"epoch {epoch + 1}/{cfg.epochs}: loss {losses / max(n, 1):.3f}, lr {sched.get_last_lr()[0]:.2e}, "
             f"temperature {float(model.temperature().detach()):.3f}, {epoch_s:.1f} s ({wait / max(epoch_s, 1e-9):.0%} waiting "
             f"for data)" + (f", GPU memory peak {gpu_gb:.1f} GB" if device.type == "cuda" else "")
             + (f", {zclip.n_spikes} clipped steps" if zclip is not None else "")
-            + (f", queue {queue.size:,} (effective batch {cfg.batch_size + queue.size:,})" if queue is not None else ""))
+            + (f", queue {queue.size:,} (effective batch {cfg.batch_size + queue.size:,})" if queue is not None else "")
+            + (f", live-momentum cosine {mom_cos / mom_n:.3f}" if mom_n else ""))
         if wb is not None:
             wb.log({"train/loss": losses / max(n, 1), "train/lr": sched.get_last_lr()[0], "train/epoch_s": epoch_s,
                     "train/temperature": float(model.temperature().detach()), "train/gpu_peak_gb": gpu_gb,
                     **({"train/queue": queue.size} if queue is not None else {}),
+                    **({"train/momentum_cosine": mom_cos / mom_n} if mom_n else {}),
                     **{f"train/{k}": v / max(n, 1) for k, v in pair_sum.items()}}, step=step)
         diverged = not math.isfinite(losses / max(n, 1))      # NaN weights never recover: stop, don't burn the GPU
         if world > 1:                                          # all GPUs stop together (no one left at a barrier)
@@ -786,16 +901,75 @@ def train(cfg: TrainConfig, rank: int = 0, world: int = 1, port: int = 0) -> Non
         dist.destroy_process_group()
 
 
+def _squeue(*args: str) -> str:
+    return subprocess.run(["squeue", "-h", *args], capture_output=True, text=True, timeout=60, check=True).stdout
+
+
+def _twin_job(cfg: TrainConfig) -> tuple[str, str] | None:
+    """(job id, user) when this is a SLURM job named after the run: only such jobs have twins (jobs left at the submit
+    script's default name, clip3d, never count as twins of each other)."""
+    jid, name, user = (os.environ.get(k, "") for k in ("SLURM_JOB_ID", "SLURM_JOB_NAME", "USER"))
+    return (jid, user) if jid and user and name == cfg.run_name else None
+
+
+def running_twin(cfg: TrainConfig) -> str | None:
+    """Twins are submissions of one run to different nodes under the run's name (g01 and g02 wait for a trinity H200
+    and also run on two of sacramento's 40 GB A100s with gpus=2). They share out_dir, so only one may train at a time:
+    the id of a RUNNING twin that started before this job (or in the same second with a lower id), else None. This is
+    RUN_ONCE's rule (slurm/train_clip.submit), checked again here because jobs submitted without RUN_ONCE run this code
+    too. None outside SLURM, for jobs not named after the run, and when squeue fails."""
+    me = _twin_job(cfg)
+    if me is None:
+        return None
+    jid, user = me
+    try:
+        mine = _squeue("-j", jid, "-o", "%S").strip()
+        for line in _squeue("-u", user, "-n", cfg.run_name, "-t", "RUNNING", "-o", "%A %S").splitlines():
+            other, start = line.split()
+            if other != jid and (start < mine or (start == mine and int(other) < int(jid))):
+                return other
+    except (OSError, subprocess.SubprocessError, ValueError) as e:
+        log(f"[twin] could not look for a running twin ({e}); training")
+    return None
+
+
+def cancel_pending_twins(cfg: TrainConfig) -> list[str]:
+    """After the run finished: cancel its pending twins, which would otherwise start later, copy the data and find
+    nothing left to train. Returns the cancelled job ids."""
+    me = _twin_job(cfg)
+    if me is None:
+        return []
+    jid, user = me
+    try:
+        ids = [j for j in _squeue("-u", user, "-n", cfg.run_name, "-t", "PENDING", "-o", "%A").split() if j != jid]
+        if ids:
+            subprocess.run(["scancel", *ids], capture_output=True, text=True, timeout=60, check=True)
+            log(f"[twin] run finished: cancelled its pending twin job(s) {' '.join(ids)}")
+        return ids
+    except (OSError, subprocess.SubprocessError) as e:
+        log(f"[twin] could not cancel the run's pending twins ({e})")
+        return []
+
+
 def main(argv=None) -> None:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--config")
     ap.add_argument("--set", nargs="*", action="extend", default=[], metavar="KEY=VALUE")
     args = ap.parse_args(argv)
     cfg = TrainConfig.from_file(args.config, args.set)
+    twin = running_twin(cfg)
+    if twin:                                     # the twin goes on with the run; this job waits for its next turn
+        jid = os.environ["SLURM_JOB_ID"]
+        log(f"[twin] job {twin} already trains {cfg.run_name}: job {jid} goes back to the queue")
+        r = subprocess.run(["scontrol", "requeue", jid], capture_output=True, text=True, timeout=60)
+        if r.returncode:
+            log(f"[twin] requeue failed ({(r.stderr or r.stdout).strip()}); this job ends here without training")
+        raise SystemExit(3)
     if cfg.gpus > 1:
         run_distributed(cfg)
     else:
         train(cfg)
+    cancel_pending_twins(cfg)                    # only reached when the run finished (a stop for requeue exits 3)
 
 
 if __name__ == "__main__":

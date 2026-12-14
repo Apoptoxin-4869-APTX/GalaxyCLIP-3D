@@ -22,6 +22,7 @@ described in **`SELECTION.md`**.
 | `index.h5` | every galaxy of every snapshot, with its snapshot, split, shard, row and particle counts |
 | `snapshots.json` | per snapshot: redshift, galaxies, usable galaxies, split sizes, build date, code commit, source |
 | `splits.h5` | the split of every split unit, shared by all snapshots, and snapshot 99's `SubhaloGrNr` (see Splits) |
+| `splits_descendant.h5`, `descendant_walks.json` | `complete` only: Stage G's split, by each entry's final SubLink descendant, whole halos dealt so both sets hold the same mix of galaxies (see Split by final descendant) |
 | `feature_stats.json` | mean and spread of every feature over 1,000 training galaxies (used to standardize; fixed) |
 | `snap_099/config.json` | the full settings of snapshot 99's build |
 | `snap_099/selection.h5` | its 5,254 selected galaxies with split and shard (`tools/build_selection.py`) |
@@ -83,7 +84,9 @@ halo, gets that halo's split.
   branch comes from the API. `--no-branch-reuse` turns this off.
 - Units already in `splits.h5` keep their split. New ones, z = 0 halos without a selected galaxy so far, are dealt
   like the first snapshot's halos, with seed (4869, snapshot), and recorded.
-- A galaxy whose branch does not reach snapshot 99 uses its own halo at its own snapshot as unit.
+- A galaxy whose branch does not reach snapshot 99 uses its own halo at its own snapshot as unit. That includes every
+  satellite that later merges into another galaxy, because the API gives it that galaxy's branch; `complete` has a
+  second split file without this gap (see Split by final descendant).
 - Consequence: at an earlier snapshot, a halo can hold galaxies of different splits when they end in different z = 0
   halos (a satellite that later leaves its host, for example). `build_selection.py` and `check_pointclouds.py`
   report how many.
@@ -336,6 +339,110 @@ PYTHONPATH=pylibs python3 -s tools/check_pointclouds.py --out /cluster/projects/
   numbers still hold: 5,254 galaxies at z = 0; at the Stage E threshold (8,192 particles) train 3,168 and val 808;
   median r99 stars 16.8 kpc, dark matter 109 kpc, gas 113 kpc, HI 27 kpc; whole galaxies hold 4.6 times the dark matter
   and 3.8 times the gas of the 5 R½ sphere.
+
+## Split by final descendant (Stage G)
+
+`complete/splits_descendant.h5` holds a second split in which no galaxy is in training at one snapshot and in
+validation at another, and both sets hold the same mix of galaxies. Since 2026-12-09 it is the default split of
+every training run and evaluation
+(`split_file` in the training config; `split_file="index.h5"` uses the store's own split instead).
+`PointCloudDataset` reads it by default too, whenever the store has the file; `split_file="index.h5"` gives the
+store's own split there as well. A relative path is read inside the store, so a job's `/scratch` copy uses its own
+file. Entries are matched on (snapshot, subhalo); a
+file that lacks an entry or lists one twice is refused.
+
+- **The gap it closes.** For a satellite that later merges into another galaxy, `sublink/simple.json` returns as
+  "Main" the main branch of the galaxy it merges into, cut off at the merger. The satellite itself is not on it:
+  for subhalo 1 at snapshot 50 the API's "Main" runs from snapshot 0 to 79 and holds subhalo 0 at 50. Such galaxies
+  have `has_branch` false and no z = 0 descendant, so their unit is their own halo at their own snapshot, drawn anew
+  at every snapshot (Splits across snapshots).
+  - In `complete` that is 1,844 of the 30,973 entries, 1,377 of the 22,743 with 8,192 star and dark-matter
+    particles. Of those: 140 satellites sat in training at some snapshots and in validation at others, and 461
+    entries were in a different split from the galaxy they merge into.
+  - On f14 it made no visible difference. The 276 unlinked validation entries scored 80–88% R@1 whether or not they
+    leaked, against 73.0% for the linked ones: they are easier, not helped by the leak.
+- **Rule.** An entry's split unit is the z = 0 FoF halo of its *final descendant*, the z = 0 galaxy its SubLink
+  descendants end in. It is found by the first of these that applies:
+  - **linked:** its main branch reaches z = 0. Its descendant is `z0_subhalo`, and its unit stays unchanged (29,129
+    entries).
+  - **cache:** it lies on a main branch cached to z = 0, or its cached branch is a z = 0 galaxy's main branch cut off
+    at the merger. Its descendant is that galaxy (1,724 entries). First, 100 of them, drawn at random, are walked on
+    the API; if one ends elsewhere, every entry is walked instead. In `complete` all 100 ended in the same galaxy at
+    the same merger point.
+  - **walk:** otherwise, `desc_snap` / `desc_sfid` in the API's subhalo records are followed until a point on a main
+    branch cached to z = 0, snapshot 99, or a subhalo without descendant (120 entries; all reached z = 0).
+  - **none:** no descendant at all. The unit is the halo of the chain's last subhalo (no entry in `complete`).
+- **Dealing.** Whole units are dealt afresh, without `splits.h5`'s split codes, so that training and validation hold
+  the same mix of galaxies as well as no galaxy in common (`deal_balanced`).
+  - Units go largest first, each to the split that keeps the units dealt so far closest to the 80/20 shares. Then
+    single moves and pairwise swaps that bring the shares closer are made, until none does.
+  - The shares are kept in every bin of: snapshot; the host halo's log M200c at the entry's snapshot (edges 11, 11.5,
+    12, 12.5, 13, 13.5); log M\* (9, 9.5, 10, 10.5); central or satellite; quenched (sSFR below 10⁻¹¹ /yr, or no star
+    formation); gas fraction (none, below 0.5, 0.5–0.8, above 0.8); stellar half-mass radius (1.3, 2, 3.2, 5 kpc);
+    merging (no z = 0 link of its own); host mass × central; host mass × snapshot; stellar mass × central. The values
+    come from `index.h5` and `snap_NNN/targets.h5`.
+  - The objective sums (validation entries − 0.2 × entries)² / (0.16 × entries) over the bins. A block's bins share
+    weight 1, so a random split of independent entries scores about 1 per block. Entries with 8,192 star and
+    dark-matter particles count fully, the others with weight 0.25.
+  - Why. The first version of the file (also 2026-12-09) kept `splits.h5`'s codes. It left 21 of the 24 z = 0 groups
+    above 10¹³ Msun in training: 19.1% of the training entries sat in such hosts against 6.7% of validation's, and
+    13.5% against 7.2% were quenched. A split that keeps halos whole can land there by chance (14% of random
+    halo-level splits differ more), but validation was a different population. That version is kept in
+    `outputs/clip/stage_g/split_versions/splits_descendant_v1_unbalanced.h5`.
+- **Result** (2026-12-09; no API requests, since the walks are in `descendant_walks.json`; the dealing takes under a
+  second: 23 rounds, 57 swaps, 5 single moves). Entries with 8,192 star and dark-matter particles:
+
+  | | train | val |
+  |---|---|---|
+  | `index.h5` (Stage F) | 18,182 | 4,561 |
+  | `splits_descendant.h5` (Stage G) | 18,195 | 4,548 |
+
+  - Objective 1.7, against 311 for `index.h5`'s split, 328 for the first version, and 359 on average for random
+    halo-level splits (5th–95th percentile 59–1,092).
+  - All 24 properties compared by `tools/split_balance.py` differ by at most 0.025 standardized mean difference; the
+    first version reached 0.38. Training / validation:
+
+    | | first version | now |
+    |---|---|---|
+    | entries in a host above 10¹³ Msun | 19.1% / 6.7% | 16.6% / 16.6% |
+    | quenched | 13.5% / 7.2% | 12.2% / 12.2% |
+    | centrals | 63.4% / 67.9% | 64.3% / 64.3% |
+    | median log M\* | 9.32 / 9.37 | 9.33 / 9.33 |
+    | median log gas mass (gas > 0) | 9.94 / 10.01 | 9.95 / 9.96 |
+    | median stellar age | 4.36 / 4.24 Gyr | 4.34 / 4.31 Gyr |
+
+  - Of the 24 z = 0 groups above 10¹³ Msun, 20 are in training and 4 in validation; they hold 24.6% of training's
+    entries and 23.6% of validation's. Validation's group above 10¹³·⁵ is the 10¹³·⁹⁷ one (612 entries); the 10¹⁴·³
+    cluster (1,017) is in training.
+  - 7,155 used entries are in a different split from `index.h5`'s (3,571 train → val, 3,584 val → train), so
+    snapshot 99's validation galaxies are no longer v3's.
+  - No z = 0 galaxy (3,576 in training, 893 in validation), no merger point and no unit is in both splits.
+  - Train / val per snapshot: 50: 2,637 / 659, 67: 2,989 / 748, 78: 3,094 / 776, 84: 3,137 / 784, 91: 3,157 / 786,
+    99: 3,181 / 795. All 30,973 entries: 24,779 / 6,194.
+- **Files.**
+  - `splits_descendant.h5`, table `galaxies`, one row per `index.h5` entry in its order: `snapshot`, `subhalo`,
+    `split` (0 train, 1 val), `unit_snap`, `unit_group`, `z0_final`, `source` (0 linked, 1 cache, 2 walk, 3 none),
+    and `merge_snap` / `merge_subhalo` (the first point on a z = 0 main branch, or a chain's last subhalo). Its
+    attributes hold the check, the dealing's report, the counts and the code's commit.
+  - `descendant_walks.json`: every point a walk passed and where it ends, so a rerun makes no requests.
+  - `index.h5`, `splits.h5` and the selections are not changed, so runs that read `index.h5`'s split (all of
+    Stage F) keep theirs.
+- **Rebuild** (API key in `~/.tng_api_key`; with `descendant_walks.json` in place no request is made). It needs every
+  snapshot's `targets.h5`. Nothing is written when a check fails, and a file that would change is refused without
+  `--force`:
+
+  ```bash
+  PYTHONPATH=pylibs python3 -s tools/split_by_descendant.py --data /cluster/projects/ska/illustris/tng50-1.pointclouds/complete
+  ```
+- **Balance check.** `tools/split_balance.py` compares training and validation on 24 properties: medians, the
+  standardized mean difference and the KS distance, each ranked against 1,000 random halo-level splits. It uses the
+  split a training config reads, or another split file:
+
+  ```bash
+  PYTHONPATH=pylibs:. python3 -s tools/split_balance.py [--split outputs/clip/stage_g/split_versions/splits_descendant_v1_unbalanced.h5]
+  ```
+- **Twins unchanged.** The memory queue and the analysis still pair entries by `z0_subhalo`, so there a merging
+  satellite stays a galaxy of its own.
 
 ## Caveats
 

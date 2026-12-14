@@ -301,6 +301,202 @@ print("PASS lineage: the first snapshot's split equals the old halo split, rerun
       "branches of later snapshots reused only if they reach z = 0 and agree, after a check with the API (one "
       "difference and all come from the API)")
 
+# ---------------------------------------------------------------- Stage G: the split by final descendant
+sys.path.insert(0, str(REPO / "tools"))
+import split_by_descendant as SBD                                                     # noqa: E402
+
+def test_split_by_descendant():
+    """Stage G split on a toy store (no shared names with the rest of this file)."""
+    B = lambda rows: np.asarray(rows, np.int64)                                           # noqa: E731
+    assert SBD.z0_points({0: {1: B([[91, 7], [99, 1]]), 2: B([[91, 7], [99, 2]]), 3: B([[91, 8], [99, 3]]),
+                              4: B([[91, 9], [95, 9]])}}) == {(99, 1): 1, (99, 2): 2, (91, 8): 3, (99, 3): 3}, \
+        "a point on two z = 0 branches is left out, branches that end early give no points"
+    # z = 0 galaxies 10-14 in halos 0-4; main branches cached for 10-13, none for 14
+    Z0_GRNR = np.array([-1] * 10 + [0, 1, 2, 3, 4], np.int32)
+    CACHES = {99: {10: B([[50, 100], [91, 110], [99, 10]]), 11: B([[50, 101], [91, 111], [95, 115], [99, 11]]),
+                   12: B([[91, 112], [99, 12]]), 13: B([[91, 113], [99, 13]])},
+              91: {110: B([[50, 100], [91, 110], [99, 10]]),
+                   201: B([[50, 101], [91, 111], [95, 115]]),   # a satellite: the branch of the galaxy it merges into, cut
+                   202: B([[90, 400], [91, 401]]),               # another galaxy's branch that ends early: walked
+                   203: B([[91, 203], [92, 302]]),               # its own branch, ending before z = 0: walked
+                   204: B([[91, 401]]), 205: B([[91, 405]])},
+              50: {200: B([[50, 101], [91, 111], [95, 115]])}}  # the same satellite at snapshot 50
+    #            snapshot  subhalo  branch  z0  split  unit (snapshot, halo)
+    ROWS = [(99, 10, 1, 10, 0, 99, 0), (99, 11, 1, 11, 1, 99, 1), (99, 12, 1, 12, 0, 99, 2), (99, 13, 1, 13, 0, 99, 3),
+            (91, 110, 1, 10, 0, 99, 0), (50, 200, 0, -1, 0, 50, 7), (91, 201, 0, -1, 1, 91, 8), (91, 202, 0, -1, 0, 91, 9),
+            (91, 203, 1, -1, 1, 91, 10), (91, 204, 0, -1, 0, 91, 11), (91, 205, 0, -1, 1, 91, 12)]
+    INDEX = {k: np.array([r[c] for r in ROWS], dt) for c, (k, dt) in enumerate(
+        [("snapshot", np.int16), ("subhalo", np.int64), ("has_branch", bool), ("z0_subhalo", np.int64),
+         ("split", np.int8), ("unit_snap", np.int16), ("unit_group", np.int64)])}
+    INDEX.update(mstar=np.array([1e10, 3e10, 5e9, 2e9, 8e9, 1e9, 1.2e9, 4e9, 6e8, 1.5e9, 2e11]),
+                 n_stars_full=np.full(len(ROWS), 9000), n_dm_full=np.full(len(ROWS), 9000),
+                 central=np.array([1, 1, 1, 1, 1, 0, 0, 0, 1, 0, 1], bool),
+                 rhalf_star_kpc=np.array([2.0, 3.0, 1.5, 4.0, 1.8, 1.0, 1.1, 2.5, 0.9, 1.2, 6.0]))
+    TARGETS = {"log_m200c": np.array([12.0, 13.6, 11.2, 11.8, 11.9, 13.4, 13.5, 13.5, 11.0, 13.5, 12.6]),
+               "log_ssfr": np.array([-10.0, -11.5, -9.8, -10.2, -9.9, -12.0, -11.8, -9.5, -10.0, -11.2, -np.inf]),
+               "gas_fraction": np.array([0.8, 0.1, 0.9, 0.7, 0.85, 0.0, 0.0, 0.6, 0.9, 0.3, 0.75])}
+    REGISTRY = {int(lineage.unit_keys(np.array([s]), np.array([g]))[0]): (int(c), int(s)) for *_, c, s, g in ROWS}
+    # SubLink descendants (desc_snap, desc_sfid, grnr) as the API's subhalo records give them
+    API = {(50, 200): (91, 201, 0), (91, 201): (95, 115, 0), (91, 202): (92, 300, 0), (92, 300): (93, 301, 0),
+           (93, 301): (95, 115, 0), (91, 203): (92, 302, 0), (92, 302): (-1, -1, 42), (91, 204): (92, 300, 0),
+           (91, 205): (99, 14, 0)}
+
+
+    class DescClient:
+        def __init__(self, api):
+            self.api, self.calls = api, 0
+
+        def get_json(self, path):
+            self.calls += 1
+            _, s, _, h = path.strip("/").split("/")
+            ds, dh, g = self.api[(int(s), int(h))]
+            return {"desc_snap": ds, "desc_sfid": dh, "grnr": g}
+
+
+    class NoClient:
+        def get_json(self, path):
+            raise AssertionError(f"no request expected, got {path}")
+
+
+    points = SBD.z0_points(CACHES)
+    walks = TMP / "walks.json"
+    wk = SBD.Walker(DescClient(API), points, walks)
+    desc, rep = SBD.final_descendants(INDEX, CACHES, points, wk, check=2, seed=1, workers=1, log=lambda *a: None)
+    assert desc["z0_final"].tolist() == [10, 11, 12, 13, 10, 11, 11, 11, -1, 11, 14]
+    assert desc["source"].tolist() == [0, 0, 0, 0, 0, 1, 1, 2, 3, 2, 2], "linked / cache / walk / no descendant"
+    assert desc["merge_snap"].tolist() == [-1] * 5 + [95, 95, 95, 92, 95, 99]
+    assert desc["merge_subhalo"].tolist() == [-1] * 5 + [115, 115, 115, 302, 115, 14] and desc["end_group"][8] == 42
+    assert rep == {"cache": 2, "cache_on_branch_itself": 0, "to_walk": 4, "checked": 2, "same_z0": 2,
+                   "same_merge_point": 2}, rep
+    assert wk.requests == 9, "each point asked once: the satellite's two entries and 202/204 share their walks"
+    unit_snap, unit_group = SBD.units(INDEX, desc, Z0_GRNR)
+    assert unit_snap.tolist() == [99] * 8 + [92, 99, 99] and unit_group.tolist() == [0, 1, 2, 3, 0, 1, 1, 1, 42, 1, 4]
+    keys = lineage.unit_keys(unit_snap, unit_group)
+    assert SBD.new_units(keys, REGISTRY) == 2, "the halo of a chain without descendant and a z = 0 halo not in splits.h5"
+    COV = {"snapshot": INDEX["snapshot"].astype(np.int64), "log_mstar": np.log10(INDEX["mstar"]),
+           "central": INDEX["central"], "log_rhalf": np.log10(INDEX["rhalf_star_kpc"]), **TARGETS,
+           "merging": desc["source"] != 0}
+    blocks = SBD.strata(COV)
+    assert blocks["host_mass"].tolist() == [3, 6, 1, 2, 2, 5, 6, 6, 1, 6, 4], "log M200c bins (13.5 opens the top one)"
+    assert blocks["quenched"].tolist() == [0, 1, 0, 0, 0, 1, 1, 0, 0, 1, 1], "sSFR below 1e-11, or no star formation"
+    assert blocks["gas"].tolist() == [3, 1, 3, 2, 3, 0, 0, 2, 3, 1, 2] and blocks["merging"].tolist() == [0] * 5 + [1] * 6
+    assert blocks["host_mass x snapshot"].max() < 7 * 3 and blocks["snapshot"].tolist() == [2] * 4 + [1, 0] + [1] * 5
+    obj = SBD.Objective(keys, blocks, SBD.used_mask(INDEX), 0.2)
+    split, dealt = SBD.deal_balanced(obj, 4869, log=lambda *a: None)
+    again, dealt2 = SBD.deal_balanced(obj, 4869, log=lambda *a: None)
+    assert np.array_equal(split, again) and {**dealt, "seconds": 0} == {**dealt2, "seconds": 0}, "a seed, one split"
+    val = np.zeros(len(obj.uniq), bool)
+    val[obj.inv[split == 1]] = True
+    assert np.array_equal(val[obj.inv], split == 1), "whole units"
+    assert all(obj.of_units(np.where(np.arange(len(val)) == u, ~val, val)) >= obj.of_units(val) - 1e-9
+               for u in range(len(val))), "no single move lowers the objective"
+    assert dealt["final"] <= dealt["greedy"] and abs(obj.of_entries(split) - dealt["final"]) < 1e-3
+    table = {"split": split, "unit_snap": unit_snap, "unit_group": unit_group, "z0_final": desc["z0_final"],
+             "source": desc["source"], "merge_snap": desc["merge_snap"], "merge_subhalo": desc["merge_subhalo"]}
+    assert set(SBD.checks(INDEX, table).values()) == {0} and "linked_split_changed" not in SBD.checks(INDEX, table)
+    merged = desc["merge_snap"] >= 0
+    point = desc["merge_snap"].astype(np.int64) * lineage.KEY_SCALE + desc["merge_subhalo"]
+    assert SBD.mixed(point[merged], INDEX["split"][merged]) == 1 and SBD.mixed(point[merged], split[merged]) == 0, \
+        "the satellite sat in training at snapshot 50 and in validation at 91; now in one split"
+    bad = dict(table, split=split.copy())
+    bad["split"][1] = 1 - split[1]                                       # a linked galaxy moved alone
+    c = SBD.checks(INDEX, bad)
+    assert c["z0_galaxies_in_both_splits"] == 1 and c["units_in_both_splits"] == 1, c
+    again, _ = SBD.final_descendants(INDEX, CACHES, points, SBD.Walker(NoClient(), points, walks), check=2, seed=1,
+                                     workers=3, log=lambda *a: None)
+    assert all(np.array_equal(again[k], desc[k]) for k in desc), "a second run takes every walk from the JSON cache"
+    wrong = {**API, (91, 201): (99, 12, 0)}                              # the API puts the satellite into galaxy 12
+    wx = SBD.Walker(DescClient(wrong), points)
+    dx, rx = SBD.final_descendants(INDEX, CACHES, points, wx, check=2, seed=1, workers=1, log=lambda *a: None)
+    assert rx["same_z0"] == 0 and dx["source"][[5, 6]].tolist() == [2, 2] and dx["z0_final"][[5, 6]].tolist() == [12, 12], \
+        "the cache disagrees with the API: every entry is walked"
+    # the whole tool on a store folder
+    st = TMP / "sbd_store"
+    for s, cache in CACHES.items():
+        (st / f"snap_{s:03d}").mkdir(parents=True, exist_ok=True)
+        lineage.write_branches(st / f"snap_{s:03d}" / "lineage.h5", cache, {})
+    Config(split=(0.8, 0.2)).save(st / "config.json")
+    from galaxyclip3d.pointclouds.layout import write_table                                # noqa: E402
+    write_table(st / "index.h5", INDEX, {})
+    lineage.save_splits(st, REGISTRY, Z0_GRNR, ("train", "val"))
+    try:
+        SBD.main(["--data", str(st), "--check", "2", "--workers", "1"], client=DescClient(API))
+        raise AssertionError("the dealing needs every snapshot's targets.h5")
+    except SystemExit as e:
+        assert "targets.h5" in str(e), e
+    for s in (99, 91, 50):                                   # rows in another order: matched on subhalo
+        m = np.flatnonzero(INDEX["snapshot"] == s)[::-1]
+        write_table(st / f"snap_{s:03d}" / "targets.h5",
+                    {"subhalo": INDEX["subhalo"][m], **{k: v[m] for k, v in TARGETS.items()}}, {})
+    got = SBD.read_covariates(st, INDEX)
+    assert all(np.allclose(got[k], COV[k]) for k in got), "covariates from index.h5 and targets.h5"
+    SBD.main(["--data", str(st), "--check", "2", "--workers", "1"], client=DescClient(API))
+    out = read_table(st / SBD.OUT_NAME)
+    assert out["split"].tolist() == split.tolist() and out["z0_final"].tolist() == desc["z0_final"].tolist()
+    assert out["subhalo"].tolist() == INDEX["subhalo"].tolist() and (st / SBD.WALKS_NAME).exists()
+    with h5py.File(st / SBD.OUT_NAME) as f:
+        assert json.loads(f.attrs["summary"])["all"]["moves"]["train -> val"] == int(((INDEX["split"] == 0) &
+                                                                                       (split == 1)).sum())
+        assert json.loads(f.attrs["dealing"])["final"] == dealt["final"] and f.attrs["splits"] == "train,val"
+        assert set(json.loads(f.attrs["summary"])["balance"]) == {"snapshot", "host_mass", "stellar_mass", "central",
+                                                                   "quenched", "gas", "size", "merging"}
+    before = (st / SBD.OUT_NAME).stat().st_mtime_ns
+    SBD.main(["--data", str(st), "--check", "2"], client=NoClient())
+    assert (st / SBD.OUT_NAME).stat().st_mtime_ns == before, "a rerun with the same input changes nothing"
+    tampered = dict(out, split=1 - out["split"])
+    write_table(st / SBD.OUT_NAME, tampered, {})
+    try:
+        SBD.main(["--data", str(st), "--check", "2"], client=NoClient())
+        raise AssertionError("a file that would change must be refused without --force")
+    except SystemExit:
+        pass
+    SBD.main(["--data", str(st), "--check", "2", "--force"], client=NoClient())
+    assert read_table(st / SBD.OUT_NAME)["split"].tolist() == split.tolist()
+    print("PASS split by final descendant: points on z = 0 branches (ambiguous ones left out), a satellite's cut-off "
+          "branch read as the galaxy it merges into (checked against API walks; one disagreement and every entry is "
+          "walked), walks stopping at a cached branch, at z = 0 and without descendant, shared walks asked once and "
+          "cached, units from the final descendants, covariates read from index.h5 and targets.h5 (in any row order; a "
+          "missing targets.h5 refused) and binned, whole units dealt to balance them (one split per seed, no single "
+          "move lowers the objective), a satellite split across training and validation now in one split, checks catch "
+          "a linked galaxy moved alone, the tool writes once, reruns change nothing, a differing file is refused "
+          "without --force")
+
+
+def test_deal_balanced():
+    """deal_balanced on 400 synthetic halos of very different sizes, the big ones massive, quenched and gas-poor."""
+    rng = np.random.default_rng(11)
+    size = np.minimum(np.ceil(rng.pareto(1.2, 400) * 4 + 1), 300).astype(int)
+    keys = np.repeat(np.arange(400) * 7 + 3, size)
+    n = len(keys)
+    host = np.repeat(11 + 0.9 * np.log10(size) + rng.normal(0, 0.2, 400), size)
+    cov = {"snapshot": rng.choice([50, 67, 78, 84, 91, 99], n), "log_mstar": rng.normal(9.4, 0.6, n),
+           "central": np.r_[True, keys[1:] != keys[:-1]], "log_rhalf": rng.normal(0.4, 0.2, n), "log_m200c": host,
+           "log_ssfr": np.where(rng.random(n) < (host - 10.5) / 4, -11.5, -10.0),
+           "gas_fraction": np.clip(rng.normal(0.7, 0.2, n) - 0.15 * (host - 11), 0, 1), "merging": rng.random(n) < 0.06}
+    used = rng.random(n) < 0.75
+    blocks = SBD.strata(cov)
+    obj = SBD.Objective(keys, blocks, used, 0.2)
+    split, dealt = SBD.deal_balanced(obj, 3, log=lambda *a: None)
+    assert SBD.mixed(keys, split) == 0 and abs(split[used].mean() - 0.2) < 0.01, split[used].mean()
+    rand = SBD.random_objective(obj, 50, 3)
+    assert dealt["final"] <= dealt["greedy"] and dealt["final"] < np.quantile(rand, 0.05) / 3, (dealt, rand.min())
+    for name in ("host_mass", "quenched", "central", "snapshot", "gas", "size"):
+        lab = blocks[name][used]
+        for b in np.unique(lab):
+            m = lab == b
+            if m.sum() >= 200 and len(np.unique(keys[used][m])) >= 20:
+                assert abs(split[used][m].mean() - 0.2) < 0.03, (name, b, split[used][m].mean())
+    again, _ = SBD.deal_balanced(obj, 3, log=lambda *a: None)
+    assert np.array_equal(again, split)
+    print(f"PASS balanced dealing: {n:,} entries in 400 halos of 1-300, whole halos, validation {split[used].mean():.3f} "
+          f"of the used entries and within 0.03 of 0.2 in every well-filled bin, objective {dealt['final']:.2f} against "
+          f"{np.quantile(rand, 0.05):.1f}-{np.quantile(rand, 0.95):.1f} for random halo-level splits (5th-95th "
+          f"percentile), the same split from the same seed")
+
+
+test_split_by_descendant()
+test_deal_balanced()
+
 # ---------------------------------------------------------------- extraction
 rows = {s: {k: v[i] for k, v in table.items()} for i, s in enumerate(table["subhalo"])}
 e0 = extract(snap, cfg, rows[0])
@@ -1418,6 +1614,17 @@ else:
     from galaxyclip3d import train_clip                                              # noqa: E402
     from galaxyclip3d.evaluation import embed, load_run, run_dataset                 # noqa: E402
     run_dir = TMP / "run_raw"
+    from galaxyclip3d.pointclouds.layout import write_table                              # noqa: E402
+    try:                                                    # every run reads the store's splits_descendant.h5
+        train_clip.build_datasets(train_clip.TrainConfig.from_file(None, [f'data="{out_r}"', 'radius="full"']))
+        raise AssertionError("the default split file is needed")
+    except FileNotFoundError as e:
+        assert 'split_file="index.h5"' in str(e), e
+    nofile = PointCloudDataset(out_r, "train", standardized=False)
+    assert nofile._settings["split_file"] == "index.h5" and nofile.split_file is None, "no split file: index.h5's"
+    write_table(out_r / "splits_descendant.h5", {k: every_r[k] for k in ("snapshot", "subhalo", "split")}, {})
+    assert PointCloudDataset(out_r, "train", standardized=False).split_file == out_r / "splits_descendant.h5", \
+        "a dataset reads the store's split file by default"
     train_clip.main(["--set", f'data="{out_r}"', 'radius="full"', 'encoder="pointnet"', "pointnet_widths=[16,32]",
                      "encoder_dim=32", "embed_dim=16", "batch_size=2", "workers=0", "eval_every=1",
                      "warmup_epochs=1", "epochs=1", 'amp="none"', f'out_dir="{run_dir}"', 'modalities=["stars","dm","gas"]'])
@@ -1427,6 +1634,7 @@ else:
     rcfg, rmodel, rck = load_run(run_dir)
     assert rck["feature_stats"] == saved and rcfg.feature_stats.endswith("feature_stats.json")
     rds = run_dataset(rcfg, "val")
+    assert rcfg.split_file == "splits_descendant.h5" and rds.split_file == out_r / "splits_descendant.h5"
     assert rds.stats == saved and rds.draw_seed == cfg_r.seed and len(rds) == len(va)
     emb = embed({"run": rmodel}, rds, workers=0)
     assert all(np.isfinite(emb["run"][m]).all() and emb["run"][m].shape[0] == len(rds) for m in ("stars", "dm", "gas"))
@@ -1434,8 +1642,54 @@ else:
           "like training but seeded (identical in every evaluation) while training draws anew, every point a "
           "particle's own position in kpc, scalars standardized and positions only turned, r99 with log_size as an "
           "option; a test split, frozen clouds, size_input with kpc and positions on a derived store are refused; a "
-          "one-epoch run on the raw store saves its statistics, and the reloaded run embeds the seeded validation set "
-          "with them")
+          "dataset reads the store's splits_descendant.h5 by default once it has one (index.h5's split before), a "
+          "run needs the file by default, and a one-epoch run on the raw store reads it, saves "
+          "its statistics, and the reloaded run embeds the seeded validation set with them")
+    # split_file (Stage G): the split from another file in the store, matched on (snapshot, subhalo)
+    from galaxyclip3d.dataset import split_column                                        # noqa: E402
+    from galaxyclip3d.pointclouds.layout import write_table                              # noqa: E402
+    base_tr, base_va = PointCloudDataset(out_r, "train", stats=st), PointCloudDataset(out_r, "val", stats=st)
+    moved = [int(base_tr.rows[0]), int(base_va.rows[0])]                    # one training and one validation entry
+    new_split = every_r["split"].copy()
+    new_split[moved] = 1 - new_split[moved]
+    order = np.random.default_rng(5).permutation(len(new_split))           # any row order: matched by key
+    cols = {"snapshot": every_r["snapshot"][order], "subhalo": every_r["subhalo"][order], "split": new_split[order]}
+    write_table(out_r / "splits_test.h5", cols, {})
+    gtr = PointCloudDataset(out_r, "train", stats=st, split_file="splits_test.h5")
+    gva = PointCloudDataset(out_r, "val", stats=st, split_file=out_r / "splits_test.h5")   # absolute works too
+    assert set(gtr.rows) == (set(base_tr.rows) - {moved[0]}) | {moved[1]}, "the moved entries change sides"
+    assert set(gva.rows) == (set(base_va.rows) - {moved[1]}) | {moved[0]}
+    assert gtr.split_file == out_r / "splits_test.h5" and base_tr.split_file == out_r / "splits_descendant.h5"
+    assert np.array_equal(split_column(every_r, out_r / "splits_test.h5"), new_split)
+    assert read_table(out_r / "index.h5")["split"].tolist() == every_r["split"].tolist(), \
+        "index.h5 itself is not changed"
+    dataset_mod._STATS.clear()
+    own = PointCloudDataset(out_r, "train", split_file="splits_test.h5")
+    assert own._settings["split_file"] == "splits_test.h5" and \
+        PointCloudDataset(out_r, "val", split_file="splits_test.h5").stats == own.stats, \
+        "validation is standardized with the statistics of its own split's training galaxies"
+    assert len(dataset_mod._STATS) == 1, "one statistics entry, under the split file's settings"
+    for name, table, err in (
+            ("splits_short.h5", {k: v[1:] for k, v in cols.items()}, "lacks 1 of"),
+            ("splits_twice.h5", {k: np.concatenate([v, v[:1]]) for k, v in cols.items()}, "twice"),
+            ("splits_test_code.h5", dict(cols, split=np.full(len(order), 2, np.int8)), "beyond"),
+            ("splits_cols.h5", {"snapshot": cols["snapshot"], "subhalo": cols["subhalo"]}, "columns")):
+        write_table(out_r / name, table, {})
+        try:
+            PointCloudDataset(out_r, "train", stats=st, split_file=name)
+            raise AssertionError(f"{name} must be refused")
+        except ValueError as e:
+            assert err in str(e), (name, e)
+    try:
+        PointCloudDataset(out_r, "train", stats=st, split_file="no_such_file.h5")
+        raise AssertionError("a missing split file must be refused")
+    except FileNotFoundError as e:
+        assert 'split_file="index.h5"' in str(e), e
+    assert PointCloudDataset(out_r, "train", stats=st, split_file="index.h5").split_file is None, "index.h5: its own"
+    print("PASS split_file: the split read from another file of the store (relative or absolute path, any row order) "
+          "moves exactly the changed entries between training and validation, index.h5 untouched, statistics "
+          "computed from the file's training galaxies; a file missing an entry, listing one twice, with a test code "
+          "on a store without test, or without a split column is refused, and so is a missing file")
 
 if os.environ.get("KEEP_TMP"):                    # KEEP_TMP=1 keeps the synthetic data and datasets to look at
     print("kept", TMP)
